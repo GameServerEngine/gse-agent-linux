@@ -12,16 +12,21 @@
 # and tells the panel the agent is ready.
 #
 # Usage:
-#   sudo bash gse-agent-linux-install.sh [--panel URL] [--key KEY] [--path DIR] [--zip FILE]
+#   sudo bash gse-agent-linux-install.sh [--panel URL] [--key KEY | --key-file FILE]
+#       [--password-file FILE] [--path DIR] [--zip FILE]
 #     --panel URL   panel address, as you open it in a browser (http://panel.example.com/panel)
 #     --key KEY     the agent key you entered on the panel's Servers page
+#     --key-file F  read the agent key from the first line of this file. Use this from scripts:
+#                   a key given with --key is visible to every user in the process list.
+#     --password-file F  read the agent user's password from the first line of this file
 #     --path DIR    install folder (default /home/<agent user>/GSP)
 #     --zip FILE    install this local release ZIP instead of downloading one
 # GSE_AGENT_PASSWORD in the environment answers the password question.
+# The panel's automatic install (Administration > Remote Agents) uses --key-file, --password-file and --zip.
 set -euo pipefail
 
 REPO="GameServerEngine/gse-agent-linux"
-PANEL=""; KEY=""; AGENT_DIR=""; ZIP=""
+PANEL=""; KEY=""; KEY_FILE=""; PASSWORD_FILE=""; AGENT_DIR=""; ZIP=""
 PASSWORD="${GSE_AGENT_PASSWORD:-}"
 
 die() { echo "ERROR: $*" >&2; exit 1; }
@@ -41,12 +46,28 @@ while [ $# -gt 0 ]; do
 	case "$1" in
 		--panel) PANEL="$2"; shift 2 ;;
 		--key) KEY="$2"; shift 2 ;;
+		--key-file) KEY_FILE="$2"; shift 2 ;;
+		--password-file) PASSWORD_FILE="$2"; shift 2 ;;
 		--path) AGENT_DIR="${2%/}"; shift 2 ;;
 		--zip) ZIP="$2"; shift 2 ;;
-		-h|--help) sed -n '2,21p' "$0"; exit 0 ;;
+		-h|--help) sed -n '2,28p' "$0"; exit 0 ;;
 		*) die "Unknown option: $1" ;;
 	esac
 done
+
+# first_line FILE -> the first line of a secret file. The file must belong to root or to the user
+# who ran sudo, and nobody else may read it.
+first_line() {
+	local owner
+	[ -f "$1" ] || die "File not found: $1"
+	owner=$(stat -c '%u' "$1")
+	{ [ "$owner" = 0 ] || [ "$owner" = "${SUDO_UID:-0}" ]; } && [ "$(( 8#$(stat -c '%a' "$1") & 8#077 ))" = 0 ] \
+		|| die "$1 must belong to root or the sudo user and not be readable by others (chmod 600)."
+	head -n1 "$1"
+}
+[ -z "$KEY_FILE" ] || [ -z "$KEY" ] || die "Use --key or --key-file, not both."
+[ -z "$KEY_FILE" ] || KEY=$(first_line "$KEY_FILE")
+[ -z "$PASSWORD_FILE" ] || PASSWORD=$(first_line "$PASSWORD_FILE")
 
 [ "$(id -u)" -eq 0 ] || die "Run this installer as root (sudo bash $0)."
 . /etc/os-release
