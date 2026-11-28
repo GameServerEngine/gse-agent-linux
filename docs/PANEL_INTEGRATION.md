@@ -190,12 +190,22 @@ helper that differs from the one it replaces reads from the wrong place and runs
 `status_sample` (polled by the panel's status history poller) also returns one line per game
 server in the homes index that has a status file, the same as the Windows agent:
 
-    home.<id>=<state>|<cpu>|<ram>|<disk>|<disk_at>
+    home.<id>=<state>|<cpu>|<ram>|<disk>|<disk_at>|<main_thread>
 
 - `cpu`: percent of the whole machine over the one-second window the sample measures.
 - `ram`: bytes of resident memory.
 - CPU and RAM add up the game process and the bot with all their child processes (from the `pid`
   in `status` and `bot-status`), plus the server's own container `gse-h<id>-a<allocation>`.
+- `main_thread`: the busiest single thread of those processes over the same window, in cores
+  (`1.000` = one core fully busy). Most game servers do their work on one main thread, so this shows
+  whether a slower core could keep up. A panel that reads only five fields ignores it.
+- `usage.<id>=<json>` (version 2): raw telemetry for the same window, never percentages. Keys: `elapsed`
+  (seconds), `cpu_seconds`, `thread_rate`, `read_bytes`, `write_bytes`, `read_ops`, `write_ops`,
+  `backend` (`native` or `docker`), `io_kind`, `build`, `version`. The processes of the game, its bot and
+  its container are counted once (union of PIDs). A process is identified by PID plus its start time, so a
+  reused PID, a changed process tree or a counter that went backwards leaves that metric out (unknown).
+  The panel (includes/resource_model.php) turns this into normalized demand using the host's calibration.
+  Test: tests/status_main_thread_test.pl.
 - `disk` and `disk_at`: size of the server folder and when it was measured. It is measured in the
   background at most once an hour (`du -sb`, result in `<home>/disk-usage`); empty until then.
 
