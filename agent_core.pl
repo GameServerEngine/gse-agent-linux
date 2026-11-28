@@ -5296,7 +5296,7 @@ sub discover_ips
 # ---------------------------------------------------------------------------
 sub status_read_cpu_totals
 {
-	my ($total, $idle, $cores) = (0, 0, 0);
+	my ($total, $idle, $cores, $steal) = (0, 0, 0, undef);
 	open(my $fh, '<', '/proc/stat') or return (0, 0, 0);
 	while (my $line = <$fh>)
 	{
@@ -5305,6 +5305,7 @@ sub status_read_cpu_totals
 			my @f = split /\s+/, $1;
 			my $last = $#f < 7 ? $#f : 7;
 			foreach my $i (0 .. $last) { $total += $f[$i] || 0; }
+			$steal = $f[7];
 			$idle = ($f[3] || 0) + ($f[4] || 0);
 		}
 		elsif ($line =~ /^cpu\d+\s/)
@@ -5313,13 +5314,14 @@ sub status_read_cpu_totals
 		}
 	}
 	close($fh);
-	return ($total, $idle, $cores);
+	return ($total, $idle, $cores, $steal);
 }
 
 sub status_read_proc_ticks
 {
-	my (%ticks, %name, %parent);
-	opendir(my $dh, '/proc') or return (\%ticks, \%name, \%parent);
+	my (%ticks, %name, %parent, %detail);
+	my $hz = POSIX::sysconf(POSIX::_SC_CLK_TCK());
+	opendir(my $dh, '/proc') or return (\%ticks, \%name, \%parent, \%detail);
 	foreach my $pid (grep { /^\d+$/ } readdir($dh))
 	{
 		open(my $fh, '<', "/proc/$pid/stat") or next;
@@ -5332,11 +5334,19 @@ sub status_read_proc_ticks
 		# Fields after the closing bracket start at field 3 of stat, so utime (14) is index 11 and stime (15) is index 12.
 		$ticks{$pid}  = ($f[11] || 0) + ($f[12] || 0);
 		$name{$pid}   = $comm;
+        next unless defined $f[19] && $hz > 0;
+        $detail{$pid} = { born => $f[19], cpu_seconds => $ticks{$pid} / $hz };
+        if (open(my $io, '<', "/proc/$pid/io")) {
+            while (<$io>) {
+                $detail{$pid}{$1} = 0 + $2 if /^(read_bytes|write_bytes):\s+(\d+)/;
+            }
+            close $io;
+        }
 		# ppid is field 4 of stat, index 1 here.
 		$parent{$pid} = ($f[1] || 0) + 0;
 	}
 	closedir($dh);
-	return (\%ticks, \%name, \%parent);
+	return (\%ticks, \%name, \%parent, \%detail);
 }
 
 sub status_read_proc_rss
@@ -5372,6 +5382,35 @@ sub status_top_five
 	return @out;
 }
 
+sub pid_union {
+    my %seen;
+    return sort { $a <=> $b } grep { defined $_ && !$seen{$_}++ } @_;
+}
+
+# An identity is PID plus OS creation time. A changing tree, counter reset or
+# missing reading makes the affected metric unknown for the entire window.
+sub process_window {
+    my ($first, $last, $first_detail, $last_detail, $elapsed) = @_;
+    my @before = pid_union(@$first);
+    my @after = pid_union(@$last);
+    return {} unless @before && "@before" eq "@after" && $elapsed > 0;
+    my %out = (elapsed => $elapsed);
+    for my $pid (@after) {
+        return {} unless defined $first_detail->{$pid}{born} && defined $last_detail->{$pid}{born}
+            && $first_detail->{$pid}{born} eq $last_detail->{$pid}{born};
+    }
+    for my $metric (qw(cpu_seconds read_bytes write_bytes read_ops write_ops)) {
+        my $sum = 0;
+        for my $pid (@after) {
+            my ($old, $new) = ($first_detail->{$pid}{$metric}, $last_detail->{$pid}{$metric});
+            if (!defined $old || !defined $new || $new < $old) { undef $sum; last; }
+            $sum += $new - $old;
+        }
+        $out{$metric} = $sum if defined $sum;
+    }
+    return \%out;
+}
+
 sub status_sample
 {
 	return "Bad Encryption Key" unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
@@ -5383,11 +5422,21 @@ sub status_sample
 	}
 
 	require Time::HiRes;
-	my ($total1, $idle1, $cores) = status_read_cpu_totals();
-	my ($ticks1, $name1) = status_read_proc_ticks();
+	my ($total1, $idle1, $cores, $steal1) = status_read_cpu_totals();
+	my ($ticks1, $name1, $parent1, $detail1) = status_read_proc_ticks();
+	my $start = Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC());
+	my $volume1 = status_volume_window();
+	my $running = status_running_homes($parent1);
+	my %before = status_container_usage({}, 0, $ticks1, $name1);
+    status_merge_container_pids($running, \%before);
+    my @game_pids = map { @{ $_->{pids} } } values %$running;
+	my $threads1 = status_read_thread_ticks(@game_pids);
 	Time::HiRes::usleep(1000000);
-	my ($total2, $idle2, $cores2) = status_read_cpu_totals();
-	my ($ticks2, $name2, $parent2) = status_read_proc_ticks();
+	my ($total2, $idle2, $cores2, $steal2) = status_read_cpu_totals();
+	my ($ticks2, $name2, $parent2, $detail2) = status_read_proc_ticks();
+    my $elapsed = Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()) - $start;
+    my $volume2 = status_volume_window();
+	my $threads2 = status_read_thread_ticks(@game_pids);
 	my $window = $total2 - $total1;
 
 	# Per-process CPU: share of the whole machine over the window.
@@ -5396,7 +5445,7 @@ sub status_sample
 	{
 		foreach my $pid (keys %$ticks2)
 		{
-			next unless exists $ticks1->{$pid};
+			next unless exists $ticks1->{$pid} && defined $detail1->{$pid}{born} && defined $detail2->{$pid}{born} && $detail1->{$pid}{born} eq $detail2->{$pid}{born};
 			my $d = $ticks2->{$pid} - $ticks1->{$pid};
 			$cpu_delta{$pid} = $d if $d > 0;
 		}
@@ -5406,8 +5455,12 @@ sub status_sample
 	my @top_cpu = status_top_five(\%cpu_delta, $name2, $cpu_scale);
 	my @top_ram = status_top_five($rss, $name2, 0);
 	my %containers = status_container_usage(\%cpu_delta, $cpu_scale, $rss, $name2);
-	my @homes = status_home_lines(\%cpu_delta, $cpu_scale, $rss, $parent2, \%containers);
-	my @container_lines = status_container_lines(\%containers);
+	# Ticks one core gives in the window: $window counts the ticks of every core.
+	my $core_ticks = $elapsed * POSIX::sysconf(POSIX::_SC_CLK_TCK());
+	my $last = status_running_homes($parent2);
+	status_merge_container_pids($last, \%containers);
+	my @homes = status_home_lines($running, \%cpu_delta, $cpu_scale, $rss, \%containers, $threads1, $threads2, $core_ticks, $last, $detail1, $detail2, $elapsed);
+	my @container_lines = status_container_lines(\%containers, \%before, $detail1, $detail2, $elapsed);
 
 	my $uptime = 0;
 	if (open(my $fh, '<', '/proc/uptime')) { my $l = <$fh>; close($fh); $uptime = int(($l // '0') =~ /^(\d+)/ ? $1 : 0); }
@@ -5442,15 +5495,32 @@ sub status_sample
 	my $mem_used = $mem_total - $mem_avail;
 	$mem_used = 0 if $mem_used < 0;
 
-	my ($disk_total, $disk_used) = (0, 0);
-	my @df = `df -P -B1 / 2>/dev/null`;
-	if (@df >= 2)
-	{
-		my @f = split /\s+/, $df[1];
-		($disk_total, $disk_used) = ($f[1] || 0, $f[2] || 0);
-	}
+    my $inventory = collect_linux_inventory(game_path => RESTIC_HOME_ROOT);
+    my $vol = $inventory->{storage}{game_volume};
+    my $disk_total = $vol->{total_bytes} || 0;
+    my $disk_used = $disk_total - ($vol->{available_bytes} || 0);
+    my %host = (version => 2, platform => 'linux', game_root => RESTIC_HOME_ROOT,
+        inventory => $inventory, volume => $volume2->{volume}, disk_total => $vol->{total_bytes},
+        disk_available => $vol->{available_bytes}, mem_total => $mem_total,
+        mem_available => defined($mem{MemAvailable}) ? $mem_avail : undef);
+    $host{steal_fraction} = ($steal2-$steal1)/$window if $window > 0 && defined $steal2 && defined $steal1 && $steal2 >= $steal1;
+    status_cgroup_envelope(\%host);
+    $host{busy_cpus} = $cores * (1 - ($idle2-$idle1)/$window) if $window > 0 && $idle2 >= $idle1;
+    if (defined $volume1->{volume} && $volume1->{volume} eq ($volume2->{volume} // '') && $elapsed > 0) {
+        my %d;
+        for my $k (qw(read_bytes write_bytes read_ops write_ops io_ms)) {
+            $d{$k} = $volume2->{$k} - $volume1->{$k};
+        }
+        unless (grep { $_ < 0 } values %d) {
+            $host{read_bps} = $d{read_bytes}/$elapsed;
+            $host{write_bps} = $d{write_bytes}/$elapsed;
+            my $ops = $d{read_ops} + $d{write_ops};
+            $host{iops} = $ops/$elapsed;
+            $host{latency_ms} = $d{io_ms}/$ops if $ops;
+        }
+    }
 
-	my $out = "1;\n";
+	my $out = "1;\nresource_host=" . encode_json(\%host) . "\n";
 	$out .= "cores=" . ($cores2 || $cores) . "\n";
 	$out .= "uptime=$uptime\n";
 	$out .= "load1=$load1\n";
@@ -5472,31 +5542,168 @@ sub status_sample
 #   home.<id>=<state>|<cpu percent of the machine>|<RAM bytes>|<disk bytes>|<when the disk was measured>
 # CPU and RAM add up the game process and the bot with all their child processes, and the
 # server's own container (gse-h<id>-a<allocation>) when it runs in Docker.
-sub status_home_lines
+# Every game server in the homes index that has a status file: home id => { dir, state, pids }.
+# pids are the game process and the bot with all their children; empty when the server is stopped.
+sub status_running_homes
 {
-	my ($cpu_delta, $cpu_scale, $rss, $parent, $containers) = @_;
+	my ($parent) = @_;
 	my %homes = gm_known_homes();
-	my @lines;
-	foreach my $id (sort { $a <=> $b } keys %homes)
+	my %running;
+	foreach my $id (keys %homes)
 	{
 		next unless (-e "$homes{$id}/status");
 		my $state = gm()->read_state($id);
 		my $bot = gm()->read_state("$id-bot");
-		my @pids = (status_pid_tree($state->{pid}, $rss, $parent), status_pid_tree($bot->{pid}, $rss, $parent));
+		$running{$id} = {
+			dir   => $homes{$id},
+			state => $state->{state},
+			pids  => [ pid_union(status_pid_tree($state->{pid}, $parent), status_pid_tree($bot->{pid}, $parent)) ],
+		};
+	}
+	return \%running;
+}
+
+# CPU ticks (user + system) of every thread of the given processes: pid => { tid => ticks }.
+sub status_read_thread_ticks
+{
+	my (@pids) = @_;
+	my %ticks;
+	foreach my $pid (@pids)
+	{
+		opendir(my $dh, "/proc/$pid/task") or next;
+		foreach my $tid (grep { /^\d+$/ } readdir($dh))
+		{
+			open(my $fh, '<', "/proc/$pid/task/$tid/stat") or next;
+			my $line = <$fh>;
+			close($fh);
+			next unless (defined $line && $line =~ /^\d+ \(/);
+			# Same layout as /proc/<pid>/stat: utime and stime are index 11 and 12 after the bracket.
+			my @f = split /\s+/, substr($line, rindex($line, ')') + 2);
+			$ticks{$pid}{"$tid:$f[19]"} = ($f[11] || 0) + ($f[12] || 0);
+		}
+		closedir($dh);
+	}
+	return \%ticks;
+}
+
+# The busiest thread of a server over the window, in cores (1.000 = one core fully busy).
+# Most game servers do their work on one main thread, so this shows whether a slower core
+# could keep up, which the total CPU of all threads cannot show.
+sub status_main_thread_cores
+{
+	my ($pids, $threads1, $threads2, $core_ticks) = @_;
+	return undef unless ($core_ticks > 0);
+	my $busiest;
+	foreach my $pid (@$pids)
+	{
+		my $after = $threads2->{$pid} || {};
+		return undef unless keys(%$after) && join(",", sort keys %$after) eq join(",", sort keys %{ $threads1->{$pid} || {} });
+		foreach my $tid (keys %$after)
+		{
+			next unless (exists $threads1->{$pid} && exists $threads1->{$pid}{$tid});
+			my $d = $after->{$tid} - $threads1->{$pid}{$tid};
+			return undef if $d < 0;
+			$busiest = $d if !defined $busiest || $d > $busiest;
+		}
+	}
+	return @$pids ? undef : 0 unless defined $busiest;
+	my $cores = $busiest / $core_ticks;
+	return $cores > 1 ? 1 : $cores;
+}
+
+sub status_merge_container_pids
+{
+    my ($homes, $containers) = @_;
+    for my $c (values %$containers) {
+        next unless defined $c->{home_id} && exists $homes->{$c->{home_id}};
+        my $home = $homes->{$c->{home_id}};
+        $home->{container} = 1;
+        $home->{pids} = [pid_union(@{$home->{pids}}, @{$c->{pids}})];
+    }
+}
+
+# Only a verified unified hierarchy can bound the game root automatically.
+# Record each ancestor quota since a leaf can say "max" inside a capped slice.
+sub status_cgroup_envelope
+{
+    my ($host) = @_;
+    open(my $cg, '<', '/proc/self/cgroup') or return;
+    my ($path) = map { chomp; /^0::(\/[^\s]*)$/ ? $1 : () } <$cg>;
+    close $cg;
+    return unless defined $path && $path !~ m{(?:^|/)\.\.(?:/|$)};
+    my $base = '/sys/fs/cgroup';
+    my $dir = $base . $path;
+    $dir =~ s{/$}{};
+    my @limits;
+    while (1) {
+        my %level;
+        for my $k (qw(cpu.max memory.max)) {
+            if (open(my $fh, '<', "$dir/$k")) {
+                chomp($level{$k} = <$fh>);
+                close $fh;
+            } elsif ($dir ne $base || !-d $dir) { return; }
+        }
+        if (defined $level{'memory.max'} && $level{'memory.max'} =~ /^(\d+)$/) {
+            my $limit = $1;
+            open(my $fh, '<', "$dir/memory.current") or return;
+            my $current = <$fh>; close $fh;
+            return unless defined $current && $current =~ /^\d+$/;
+            $host->{mem_total} = $limit if $limit < $host->{mem_total};
+            my $free = $limit > $current ? $limit - $current : 0;
+            $host->{mem_available} = $free if defined $host->{mem_available} && $free < $host->{mem_available};
+        }
+        push @limits, \%level;
+        last if $dir eq $base;
+        $dir =~ s{/[^/]+$}{};
+    }
+    $host->{limits} = {path => $path, ancestors => \@limits};
+    if (open(my $fh, '<', '/sys/devices/system/cpu/smt/active')) {
+        chomp($host->{limits}{smt} = <$fh>); close $fh;
+    }
+}
+
+sub status_volume_window
+{
+    my $path = RESTIC_HOME_ROOT;
+    my @st = stat($path);
+    return {} unless @st;
+    # sysfs identifies the backing block device for this filesystem.
+    my $dev = $st[0];
+    my $major = (($dev >> 8) & 0xfff) | (($dev >> 32) & ~0xfff);
+    my $minor = ($dev & 0xff) | (($dev >> 12) & ~0xff);
+    open(my $fh, '<', "/sys/dev/block/$major:$minor/stat") or return {};
+    my @v = split ' ', <$fh>;
+    close $fh;
+    return {} unless @v >= 11;
+    return {volume => "$major:$minor", read_bytes => $v[2]*512, write_bytes => $v[6]*512,
+        read_ops => 0+$v[0], write_ops => 0+$v[4], io_ms => $v[3]+$v[7]};
+}
+
+sub status_home_lines
+{
+	my ($running, $cpu_delta, $cpu_scale, $rss, $containers, $threads1, $threads2, $core_ticks, $last, $first_detail, $last_detail, $elapsed) = @_;
+	my @lines;
+	foreach my $id (sort { $a <=> $b } keys %$running)
+	{
+		my $home = $running->{$id};
 		my ($cpu, $ram) = (0, 0);
-		foreach my $pid (@pids)
+		foreach my $pid (@{ $home->{pids} })
 		{
 			$cpu += ($cpu_delta->{$pid} || 0) * $cpu_scale;
 			$ram += $rss->{$pid} || 0;
 		}
-		foreach my $c (values %$containers)
-		{
-			next unless (defined $c->{home_id} && $c->{home_id} == $id);
-			$cpu += $c->{cpu};
-			$ram += $c->{ram};
-		}
-		my ($disk, $disk_at) = status_home_disk($homes{$id});
-		push @lines, sprintf("home.%d=%s|%.2f|%d|%s|%s", $id, $state->{state}, $cpu, $ram, $disk, $disk_at);
+		my $main = status_main_thread_cores($home->{pids}, $threads1, $threads2, $core_ticks);
+		my ($disk, $disk_at) = status_home_disk($home->{dir}, $id);
+		my $raw = process_window($home->{pids}, $last->{$id}{pids} || [], $first_detail, $last_detail, $elapsed);
+        $raw->{thread_rate} = $main if defined $main && defined $raw->{cpu_seconds};
+        $raw->{version} = 2;
+        $raw->{backend} = $home->{container} ? 'docker' : 'native';
+        my $build = status_install_build($home->{dir});
+        $raw->{build} = $build if defined $build;
+        $raw->{io_kind} = 'linux_storage_bytes';
+        push @lines, "usage.$id=" . encode_json($raw);
+        push @lines, sprintf("home.%d=%s|%.2f|%d|%s|%s|%s", $id, $home->{state}, $cpu, $ram, $disk, $disk_at,
+            defined $main ? sprintf("%.3f", $main) : '');
 	}
 	return @lines;
 }
@@ -5504,13 +5711,14 @@ sub status_home_lines
 # A process and all its children, only if the process is running now. Empty for a stopped server.
 sub status_pid_tree
 {
-	my ($root, $rss, $parent) = @_;
+	my ($root, $parent) = @_;
 	return () unless (defined $root && $root =~ /^\d+$/ && $root > 0 && exists $parent->{$root});
 	my @tree = ($root);
+	my %visited = ($root => 1);
 	for (my $i = 0; $i < @tree; $i++)
 	{
 		my $pid = $tree[$i];
-		push @tree, grep { $parent->{$_} == $pid && $_ != $pid } keys %$parent;
+		push @tree, grep { $parent->{$_} == $pid && !$visited{$_}++ } keys %$parent;
 	}
 	return @tree;
 }
@@ -5518,24 +5726,67 @@ sub status_pid_tree
 # Size of a game server folder, from the disk-usage file in it ("<epoch> <bytes>").
 # Measuring a big folder takes a while, so it runs in the background at most once an hour
 # and this returns the last result. Empty values until the first measurement is done.
+# Steam build identity is only known for a single unambiguous installed manifest.
+sub status_install_build
+{
+    my ($home) = @_;
+    opendir(my $dh, $home) or return undef;
+    my @dirs = ($home, map { "$home/$_" } grep { /^[\w.-]+$/ && !/^\./ && -d "$home/$_" && !-l "$home/$_" } readdir $dh);
+    closedir $dh;
+    my @builds;
+    for my $dir (@dirs) {
+        my $steam = "$dir/steamapps";
+        next if -l $steam;
+        opendir(my $apps, $steam) or next;
+        for my $file (grep { /^appmanifest_\d+\.acf$/ } readdir $apps) {
+            next unless -f "$steam/$file" && !-l "$steam/$file";
+            open(my $fh, '<', "$steam/$file") or next;
+            my $buf;
+            read($fh, $buf, 65536);
+            close $fh;
+            my ($app) = $file =~ /(\d+)/;
+            push @builds, "$app:$1" if $buf =~ /"buildid"\s+"(\d+)"/;
+        }
+        closedir $apps;
+    }
+    return @builds == 1 ? $builds[0] : undef;
+}
+
 sub status_home_disk
 {
-	my ($home_dir) = @_;
-	my $cache = "$home_dir/disk-usage";
-	my ($at, $bytes) = ('', '');
-	if (open(my $fh, '<', $cache))
-	{
-		my $line = <$fh>;
-		close($fh);
-		($at, $bytes) = ($1, $2) if (defined $line && $line =~ /^(\d+) (\d+)/);
-	}
-	my $running = "$cache.running";
-	my $busy = -e $running && (time() - (stat($running))[9]) < 3600;
-	if (!$busy && ($at eq '' || time() - $at >= 3600))
-	{
-		system("touch '$running' && ( b=\$(du -sb '$home_dir' 2>/dev/null | cut -f1); [ -n \"\$b\" ] && echo \"\$(date +%s) \$b\" > '$cache'; rm -f '$running' ) >/dev/null 2>&1 &");
-	}
-	return ($bytes, $at);
+    my ($home_dir, $id) = @_;
+    return ('', '') unless defined $id && $id =~ /^\d+$/ && -d $home_dir;
+    my $dir = AGENT_RUN_DIR . '/resource-cache';
+    return ('', '') unless -d $dir || mkdir($dir, 0700) || -d $dir;
+    my $cache = "$dir/$id";
+    my ($at, $bytes) = ('', '');
+    if (open(my $fh, '<', $cache)) {
+        my $line = <$fh>;
+        ($at, $bytes) = ($1, $2) if defined $line && $line =~ /^(\d+) (\d+)$/;
+        close $fh;
+    }
+    return ($bytes, $at) if $at ne '' && time() >= $at && time() - $at < 3600;
+    open(my $lock, '>>', "$cache.lock") or return ($bytes, $at);
+    return ($bytes, $at) unless flock($lock, LOCK_EX | LOCK_NB);
+    my $pid = fork();
+    if (defined $pid && !$pid) {
+        open(STDIN, '<', '/dev/null');
+        open(STDOUT, '>', '/dev/null');
+        open(STDERR, '>', '/dev/null');
+        $SIG{CHLD} = 'DEFAULT';
+        if (open(my $du, '-|', 'du', '-s', '-B1', '--', $home_dir)) {
+            my $line = <$du>;
+            if (close($du) && defined $line && $line =~ /^(\d+)\s/) {
+                my $allocated = $1;
+                if (open(my $fh, '>', "$cache.tmp")) {
+                    print $fh time() . " $allocated\n";
+                    rename("$cache.tmp", $cache) if close($fh);
+                }
+            }
+        }
+        POSIX::_exit(0);
+    }
+    return ($bytes, $at);
 }
 
 # CPU and RAM of every running Docker container, found from each process's cgroup
@@ -5553,6 +5804,7 @@ sub status_container_usage
 		next unless (defined $cgroup && $cgroup =~ m{/docker[-/]([0-9a-f]{12,64})(?:\.scope)?\s*$}m);
 		my $c = $by_id{$1} ||= { cpu => 0, ram => 0, top_ram => -1, process => '' };
 		$c->{cpu} += ($cpu_delta->{$pid} || 0) * $cpu_scale;
+		push @{ $c->{pids} }, $pid;
 		$c->{ram} += $rss->{$pid} || 0;
 		if (($rss->{$pid} || 0) > $c->{top_ram})
 		{
@@ -5577,7 +5829,7 @@ sub status_container_usage
 #   container.<n>=<name>|<image>|<cpu percent of the machine>|<RAM bytes>|<main process>
 sub status_container_lines
 {
-	my ($containers) = @_;
+	my ($containers, $before, $start_detail, $end_detail, $elapsed) = @_;
 	my @lines;
 	my $n = 0;
 	foreach my $id (sort keys %$containers)
@@ -5586,7 +5838,13 @@ sub status_container_lines
 		next if (defined $c->{home_id});
 		my @text = map { my $v = defined $_ ? $_ : ''; $v =~ s/[|\r\n]//g; substr($v, 0, 60) } ($c->{name} // substr($id, 0, 12), $c->{image}, $c->{process});
 		$n++;
-		push @lines, sprintf("container.%d=%s|%s|%.2f|%d|%s", $n, $text[0], $text[1], $c->{cpu}, $c->{ram}, $text[2]);
+        my $raw = process_window($before->{$id}{pids} || [], $c->{pids}, $start_detail, $end_detail, $elapsed);
+        $raw->{version} = 2;
+        $raw->{backend} = 'docker';
+        $raw->{container_id} = $id;
+        $raw->{io_kind} = 'linux_storage_bytes';
+        push @lines, "container_usage.$n=" . encode_json($raw);
+        push @lines, sprintf("container.%d=%s|%s|%.2f|%d|%s", $n, $text[0], $text[1], $c->{cpu}, $c->{ram}, $text[2]);
 	}
 	return @lines;
 }
@@ -7332,7 +7590,7 @@ sub agent_hardware_inventory
 {
 	return component_update_response(success => 0, status => 'bad_encryption', message => 'Bad Encryption Key')
 		unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
-	my $inventory = eval { collect_linux_inventory(game_path => AGENT_RUN_DIR) };
+	my $inventory = eval { collect_linux_inventory(game_path => RESTIC_HOME_ROOT) };
 	return component_update_response(success => 0, status => 'error', message => 'Hardware inventory failed.') unless($inventory);
 	return component_update_response(
 		success => 1,
