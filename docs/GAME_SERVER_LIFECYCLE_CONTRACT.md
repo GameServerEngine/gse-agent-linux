@@ -133,7 +133,7 @@ The current Linux lifecycle is concentrated in `agent_core.pl`.
 | Current status | `server_status_without_decrypt` combines screen, metadata PIDs, and port evidence; legacy status hints are not active status input. |
 | Current port owner lookup | `find_process_pids_by_port_without_decrypt` checks TCP and UDP via `lsof` and `ss`, returns all discovered owner PIDs, and hard-stop classification refuses protected or ambiguous owners. |
 | Current port listening check | `is_port_listening_without_decrypt` checks TCP/UDP via `ss`, `netstat`, and `lsof` near lines 1465-1495. |
-| Current home PID cleanup | `kill_home_pid_files_without_decrypt` reads and removes `watchdog.pid`, `bot.pid`, and `game.pid` near lines 1401-1422. |
+| Current home PID cleanup | The game manager (`GameManager.pm`, `GameManagerLinux.pm`) owns it. The old `kill_home_pid_files_without_decrypt` helper in `agent_core.pl` was unused and has been removed. |
 | Current game-key path helpers | `validate_game_key_without_decrypt`, `resolve_game_root_without_decrypt`, and `resolve_game_payload_path_without_decrypt` mirror the Panel helper rules and keep Start payload paths beneath `management_home/<game_key>`. |
 
 ## Generated Management Artifacts

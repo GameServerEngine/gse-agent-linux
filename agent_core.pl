@@ -71,8 +71,6 @@ use constant AGENT_PORT	 => $Cfg::Config{listen_port};
 use constant AGENT_CODE_VERSION => 'gse-linux-agent-1.6.0';
 use constant AGENT_VERSION  => AGENT_CODE_VERSION;
 use constant AGENT_PROTOCOL_VERSION => 1;
-use constant WEB_ADMIN_API_KEY  => $Cfg::Config{web_admin_api_key};
-use constant WEB_API_URL => $Cfg::Config{web_api_url};
 use constant STEAM_DL_LIMIT => $Cfg::Config{steam_dl_limit};
 # Resource stats database configuration
 use constant STATS_DB_HOST => $Cfg::Config{stats_db_host};
@@ -83,12 +81,6 @@ use constant STATS_TABLE_PREFIX => $Cfg::Config{stats_table_prefix};
 use constant STATS_FREQUENCY_MINUTES => $Cfg::Config{stats_frequency_minutes};
 use constant SCREEN_LOG_LOCAL  => $Cfg::Preferences{screen_log_local};
 use constant DELETE_LOGS_AFTER  => $Cfg::Preferences{delete_logs_after};
-use constant PORT_VALIDATION_ENABLED =>
-  defined($Cfg::Preferences{PortValidationEnabled}) ? $Cfg::Preferences{PortValidationEnabled} : 1;
-use constant STARTUP_VALIDATION_TIMEOUT =>
-  defined($Cfg::Preferences{StartupValidationTimeoutSeconds}) ? $Cfg::Preferences{StartupValidationTimeoutSeconds} : 180;
-use constant PORT_CHECK_INTERVAL_SECONDS =>
-  defined($Cfg::Preferences{PortCheckIntervalSeconds}) ? $Cfg::Preferences{PortCheckIntervalSeconds} : 5;
 use constant LINUX_USER_PER_GAME_SERVER  => $Cfg::Preferences{linux_user_per_game_server};
 use constant CONTAINER_RUNTIME_ENABLED =>
   defined($Cfg::Preferences{container_runtime_enabled}) && $Cfg::Preferences{container_runtime_enabled} eq "1" ? 1 : 0;
@@ -2738,13 +2730,6 @@ sub find_process_pids_by_port_without_decrypt
 	return sort { $a <=> $b } keys %pids;
 }
 
-sub find_process_pid_by_port_without_decrypt
-{
-	my ($port, $protocol) = @_;
-	my @pids = find_process_pids_by_port_without_decrypt($port, $protocol);
-	return @pids ? $pids[0] : "";
-}
-
 sub read_home_pid_targets_without_decrypt
 {
 	my ($home_path) = @_;
@@ -2825,40 +2810,6 @@ sub kill_pid_tree_with_escalation_without_decrypt
 	}
 	$result{success} = 0 if(@{$result{remaining}});
 	return \%result;
-}
-
-sub kill_home_pid_files_without_decrypt
-{
-	my ($home_path, $as_user) = @_;
-	return unless(defined($home_path) && $home_path ne "");
-	foreach my $target (read_home_pid_targets_without_decrypt($home_path))
-	{
-		logger "Attempting forced stop for $target->{source} PID $target->{pid}.";
-		kill_pid_tree_with_escalation_without_decrypt($target->{pid}, $as_user, $home_path, $target->{source});
-	}
-}
-
-sub force_kill_tracked_and_port_without_decrypt
-{
-	my ($home_id, $server_port, $as_user, $home_path) = @_;
-	my $pid_meta = read_pid_metadata($home_id);
-	my @tracked_pids = ();
-	push(@tracked_pids, $pid_meta->{game_pid}) if(defined($pid_meta->{game_pid}) && $pid_meta->{game_pid} =~ /^\d+$/);
-	my %seen;
-	foreach my $pid (@tracked_pids)
-	{
-		next if($seen{$pid});
-		$seen{$pid} = 1;
-		kill_pid_tree_with_escalation_without_decrypt($pid, $as_user, $home_path, "runtime_status");
-	}
-	foreach my $port_pid (find_process_pids_by_port_without_decrypt($server_port, "any"))
-	{
-		next if($seen{$port_pid});
-		$seen{$port_pid} = 1;
-		next if(process_is_protected_without_decrypt($port_pid));
-		next if(defined($home_path) && $home_path ne "" && !process_associated_with_home_without_decrypt($port_pid, $home_path));
-		kill_pid_tree_with_escalation_without_decrypt($port_pid, $as_user, $home_path, "port:$server_port");
-	}
 }
 
 # Build a stable evidence snapshot used by stop verification and structured failures.
@@ -3060,59 +3011,6 @@ sub is_port_listening_without_decrypt
 		my $out = `$command`;
 		next unless(defined($out) && $out ne "");
 		return 1 if($out =~ /[:.]$port(\s|$)/);
-	}
-	return 0;
-}
-
-sub add_expected_port
-{
-	my ($ports, $name, $port, $protocol) = @_;
-	return unless(defined($port) && $port =~ /^[0-9]+$/ && $port > 0 && $port <= 65535);
-	$protocol = "any" unless(defined($protocol) && $protocol =~ /^(tcp|udp|any)$/i);
-	push(@$ports, { name => $name, port => int($port), protocol => lc($protocol) });
-}
-
-sub build_expected_ports
-{
-	my ($server_port, $query_port, $rcon_port) = @_;
-	my @expected_ports = ();
-	add_expected_port(\@expected_ports, "game", $server_port, "any");
-	foreach my $part (split(/[\s,;]+/, $query_port || ""))
-	{
-		add_expected_port(\@expected_ports, "query", $part, "any");
-	}
-	foreach my $part (split(/[\s,;]+/, $rcon_port || ""))
-	{
-		add_expected_port(\@expected_ports, "rcon", $part, "any");
-	}
-	return @expected_ports;
-}
-
-sub validate_expected_ports
-{
-	my ($server_ip, @expected_ports) = @_;
-	my @listening_ports = ();
-	my @missing_ports = ();
-	foreach my $expected (@expected_ports)
-	{
-		if(is_port_listening_without_decrypt($server_ip, $expected->{port}, $expected->{protocol}))
-		{
-			push(@listening_ports, $expected);
-		}
-		else
-		{
-			push(@missing_ports, $expected);
-		}
-	}
-	return (\@listening_ports, \@missing_ports);
-}
-
-sub has_listening_port_named
-{
-	my ($ports, $name) = @_;
-	foreach my $port (@$ports)
-	{
-		return 1 if($port->{name} eq $name);
 	}
 	return 0;
 }
@@ -3500,38 +3398,6 @@ sub renice_process_without_decrypt
 			{
 				logger "Unable to renice process, probably bad sudo password or not in sudoers list.";
 				return -1
-			}
-		}
-	}
-	return 1;
-}
-
-# This is used to force a process to run on a particular CPU
-sub force_cpu
-{
-	return force_cpu_without_decrypt(decrypt_params(@_));
-}
-
-sub force_cpu_without_decrypt
-{
-	my ($home_id, $cpu) = @_;
-	if ($cpu ne 'NA')
-	{
-		my @pids = get_home_pids($home_id);
-		logger
-		  "Setting server from home_id $home_id with pids @pids to run on CPU $cpu.";
-		foreach my $pid (@pids)
-		{
-			my $rpid = kill 0, $pid;
-			if ($rpid == 1)
-			{
-				my $ret = sudo_exec_without_decrypt('/usr/bin/taskset -pc '.$cpu.' '.$pid);
-				($ret) = split(/;/, $ret, 2);
-				if($ret != 1)
-				{
-					logger "Unable to set cpu, probably a bad sudo password or not in sudoers list.";
-					return -1
-				}
 			}
 		}
 	}
@@ -4489,12 +4355,6 @@ sub lock_additional_files_logic{
 }
 
 
-
-sub multiline_to_bash_commands{
-	my ($multiLineVar) = @_;
-	$multiLineVar =~ s/[\n]+/ && /g;
-	return $multiLineVar;
-}
 
 sub startup_comma_format_to_multiline{
 	my ($multiLineVar) = @_;
@@ -6827,31 +6687,6 @@ sub sudo_exec_without_decrypt
 	return -1;
 }
 
-sub sudo_exec_without_decrypt_no_return
-{
-	my ($sudo_exec, $as_user) = @_;
-	$sudo_exec =~ s/('+)/'"$1"'/g;
-	if( !defined($as_user) )
-	{
-		$as_user = "root";
-	}
-
-	my $command = "echo '$SUDOPASSWD'|sudo -kS -p \"<prompt>\" su -c '$sudo_exec' $as_user 2>&1";
-	my @cmdret = qx($command);
-	$cmdret[0] =~ s/^<prompt>//g if defined $cmdret[0];
-	chomp(@cmdret);
-
-	my $ret = pop(@cmdret);
-	chomp($ret);
-
-	if ("X$ret" eq "X0")
-	{
-		return "1;".encode_list(@cmdret);
-	}
-
-	return -1;
-}
-
 sub secure_path
 {
 	chomp(@_);
@@ -9100,71 +8935,11 @@ sub get_workshop_mods_info()
 	return -1;
 }
 
-sub get_setting_using_api
-{
-	my ($setting_name) = @_;
-
-	if(defined WEB_API_URL && WEB_API_URL ne "" && defined WEB_ADMIN_API_KEY && WEB_ADMIN_API_KEY ne ""){
-		my $url = WEB_API_URL . "?setting/get&setting_name=" . $setting_name . "&token=" . WEB_ADMIN_API_KEY;
-		my $ua = LWP::UserAgent->new;
-		$ua->agent('Mozilla/5.0');
-		$ua->timeout(5);
-		$ua->ssl_opts( verify_hostname => 0 ,SSL_verify_mode => 0x00);
-		my $response = $ua->get($url);
-		return $response->decoded_content();
-	}
-
-	return -1;
-}
-
 sub is_integer {
    defined $_[0] && $_[0] =~ /^[+-]?\d+$/;
-}
-
-sub get_minecraft_rcon_port{
-	my ($home_dir) = @_;
-	my $port = -1;
-	my $findStr = "rcon.port=";
-	my $file = Path::Class::File->new($home_dir, "server.properties");
-
-	open(FH, '<', $file) or return -1;
-
-	while(<FH>){
-		if (begins_with($_,$findStr)){
-			$port = int(substr($_, length($findStr)));
-			last;
-		}
-	}
-
-	close(FH);
-
-	return $port;
 }
 
 sub begins_with
 {
     return substr($_[0], 0, length($_[1])) eq $_[1];
-}
-
-sub generate_random_password{
-	my ($length) = @_;
-	my @alphanumeric = ('a'..'z', 'A'..'Z', 0..9,'!','_','-');
-	my @numeric = (0..9);
-	my $randpassword = '';
-
-	if(not defined $length || not is_integer($length)){
-		$length = 16;
-	}
-
-	until ( length($randpassword) > $length ) {
-			$randpassword = $randpassword . join '', map $alphanumeric[rand @alphanumeric], 0..(rand @numeric);
-	}
-
-	return $randpassword;
-}
-
-sub trim{
-	my $s = shift;
-	$s =~ s/^\s+|\s+$//g;
-	return $s
 }

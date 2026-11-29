@@ -94,12 +94,6 @@ require_text "$repo_root/install.sh" "systemctl stop"
 require_text "$repo_root/install.sh" "systemctl disable"
 require_text "$repo_root/install.sh" "rm -f \"\$unit_path\""
 
-require_text "$repo_root/agent_core.pl" "PortValidationEnabled"
-require_text "$repo_root/agent_core.pl" "StartupValidationTimeoutSeconds"
-require_text "$repo_root/agent_core.pl" "PortCheckIntervalSeconds"
-require_text "$repo_root/agent_core.pl" "sub build_expected_ports"
-require_text "$repo_root/agent_core.pl" "sub validate_expected_ports"
-require_text "$repo_root/agent_core.pl" "sub has_listening_port_named"
 require_text "$repo_root/agent_core.pl" 'my $os = `uname -sr 2>/dev/null`;'
 require_text "$repo_root/agent_core.pl" "clear_pid_metadata(\$home_id);"
 require_text "$repo_root/agent_core.pl" "SteamCMD is unavailable. Expected bundled bootstrap executable"
