@@ -48,8 +48,6 @@ required_packages=(
 )
 
 optional_packages=(
-	libdbi-perl
-	libdbd-mysql-perl
 	libfcgi-perl
 	apache2
 	php

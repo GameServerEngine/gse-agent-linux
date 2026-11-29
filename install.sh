@@ -289,6 +289,8 @@ remove_managed_agent_files() {
 		ArmaBE Crypt EHCP File Frontier IspConfig KKrcon Minecraft Time
 		db docs documentation includes php-query systemd
 	)
+	# db/ and resource_usage_test.pl belonged to the old resource stats database (removed 2026-11-29);
+	# they stay in these lists so an upgrade deletes the old copies.
 	local managed_files=(
 		COPYING DEVELOPMENT README.md agent_conf.sh extPatterns.txt
 		agent_core.pl agent_core_run screen_config screen_config_bk

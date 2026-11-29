@@ -234,12 +234,6 @@ cat > "$AGENT_DIR/Cfg/Config.pm" <<EOF
 	agent_event_url => '$(pq "$PANEL")/agent_event_receiver.php',
 	remote_server_id => '$SERVER_ID',
 	steam_dl_limit => '0',
-	stats_db_host => '',
-	stats_db_user => '',
-	stats_db_pass => '',
-	stats_db_name => '',
-	stats_table_prefix => '',
-	stats_frequency_minutes => '5',
 );
 EOF
 cp "$AGENT_DIR/Cfg/Preferences.pm.default" "$AGENT_DIR/Cfg/Preferences.pm"

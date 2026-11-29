@@ -220,12 +220,6 @@ cat > "$cfgfile" <<EOF
 	agent_event_url => '${agent_event_url_q}',
 	remote_server_id => '${remote_server_id_q}',
 	steam_dl_limit => '0',
-	stats_db_host => '',
-	stats_db_user => '',
-	stats_db_pass => '',
-	stats_db_name => '',
-	stats_table_prefix => '',
-	stats_frequency_minutes => '5',
 );
 EOF
 
