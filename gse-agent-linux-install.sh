@@ -13,7 +13,7 @@
 #
 # Usage:
 #   sudo bash gse-agent-linux-install.sh [--panel URL] [--key KEY | --key-file FILE]
-#       [--password-file FILE] [--path DIR] [--zip FILE]
+#       [--password-file FILE] [--path DIR] [--zip FILE] [--reinstall]
 #     --panel URL   panel address, as you open it in a browser (http://panel.example.com/panel)
 #     --key KEY     the agent key you entered on the panel's Servers page
 #     --key-file F  read the agent key from the first line of this file. Use this from scripts:
@@ -21,12 +21,15 @@
 #     --password-file F  read the agent user's password from the first line of this file
 #     --path DIR    install folder (default /home/<agent user>/GSP)
 #     --zip FILE    install this local release ZIP instead of downloading one
+#     --reinstall   take over a machine that already has an agent and/or the agent user: the old
+#                   Cfg/Config.pm is saved first, the old service is reused, and an existing agent user
+#                   gets the password from --password-file (the panel keeps it for the agent's sudo)
 # GSE_AGENT_PASSWORD in the environment answers the password question.
 # The panel's automatic install (Administration > Remote Agents) uses --key-file, --password-file and --zip.
 set -euo pipefail
 
 REPO="GameServerEngine/gse-agent-linux"
-PANEL=""; KEY=""; KEY_FILE=""; PASSWORD_FILE=""; AGENT_DIR=""; ZIP=""
+PANEL=""; KEY=""; KEY_FILE=""; PASSWORD_FILE=""; AGENT_DIR=""; ZIP=""; REINSTALL=0; EXISTING_AGENT=0; EXISTING_SERVICE=""
 PASSWORD="${GSE_AGENT_PASSWORD:-}"
 
 die() { echo "ERROR: $*" >&2; exit 1; }
@@ -50,7 +53,8 @@ while [ $# -gt 0 ]; do
 		--password-file) PASSWORD_FILE="$2"; shift 2 ;;
 		--path) AGENT_DIR="${2%/}"; shift 2 ;;
 		--zip) ZIP="$2"; shift 2 ;;
-		-h|--help) sed -n '2,28p' "$0"; exit 0 ;;
+		--reinstall) REINSTALL=1; shift ;;
+		-h|--help) sed -n '2,31p' "$0"; exit 0 ;;
 		*) die "Unknown option: $1" ;;
 	esac
 done
@@ -118,8 +122,10 @@ say "Panel server $SERVER_ID ($(cfg .name)): agent user $AGENT_USER, port $AGENT
 
 [ -n "$AGENT_DIR" ] || AGENT_DIR="/home/$AGENT_USER/GSP"
 case "$AGENT_DIR" in /|/bin*|/boot*|/dev*|/etc*|/lib*|/proc*|/root*|/sbin*|/sys*|/usr*) die "The agent cannot be installed in $AGENT_DIR." ;; esac
-[ ! -e "$AGENT_DIR/Cfg/Config.pm" ] || ! grep -q "remote_server_id => '[0-9]" "$AGENT_DIR/Cfg/Config.pm" \
-	|| die "An agent is already installed in $AGENT_DIR. Update it from the panel."
+if [ -e "$AGENT_DIR/Cfg/Config.pm" ] && grep -q "remote_server_id => '[0-9]" "$AGENT_DIR/Cfg/Config.pm"; then
+	[ "$REINSTALL" = 1 ] || die "An agent is already installed in $AGENT_DIR. Update it from the panel, or run this installer with --reinstall to take it over."
+	EXISTING_AGENT=1
+fi
 
 # ---------- agent user (asked now, created after the prerequisites) ----------
 if [ -z "$PASSWORD" ]; then
@@ -178,8 +184,27 @@ else
 fi
 usermod -aG sudo "$AGENT_USER"
 # The agent runs privileged steps as: echo <password> | sudo -S ...
-su -s /bin/bash "$AGENT_USER" -c 'sudo -S -k -p "" true' <<<"$PASSWORD" >/dev/null 2>&1 \
-	|| die "sudo does not accept this password for $AGENT_USER. Check the password and run again."
+agent_sudo_ok() { su -s /bin/bash "$AGENT_USER" -c 'sudo -S -k -p "" true' <<<"$PASSWORD" >/dev/null 2>&1; }
+if ! agent_sudo_ok; then
+	if [ -n "$PASSWORD_FILE" ]; then
+		# Unattended install (the panel's automatic install): the password in the file is the one the panel keeps
+		# for this agent, so the existing account takes it.
+		say "Setting the password of the existing user $AGENT_USER to the one in $PASSWORD_FILE"
+		echo "$AGENT_USER:$PASSWORD" | chpasswd
+	fi
+	agent_sudo_ok || die "sudo does not accept this password for $AGENT_USER. Check the password and run again."
+fi
+
+if [ "$EXISTING_AGENT" = 1 ]; then
+	say "Taking over the existing agent in $AGENT_DIR (its Config.pm is saved first)"
+	cp -p "$AGENT_DIR/Cfg/Config.pm" "$AGENT_DIR/Cfg/Config.pm.bak-$(date +%Y%m%d-%H%M%S)"
+	for unit in /etc/systemd/system/agent_core.service /etc/systemd/system/gse-agent-*.service; do
+		if [ -f "$unit" ] && grep -qF "$AGENT_DIR" "$unit"; then
+			EXISTING_SERVICE=$(basename "$unit" .service)
+			systemctl stop "$EXISTING_SERVICE" 2>/dev/null || true
+		fi
+	done
+fi
 
 say "Copying the agent to $AGENT_DIR"
 mkdir -p "$AGENT_DIR"
@@ -189,11 +214,13 @@ cp -a "$SRC/." "$AGENT_DIR/"
 # A Perl single-quoted string: escape \ and '.
 pq() { printf '%s' "$1" | sed -e "s/\\\\/\\\\\\\\/g" -e "s/'/\\\\'/g"; }
 is_local_ip() { ip -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep -qxF "$1"; }
+# All addresses, like every other agent: the panel can then use any address of the machine (public or VPN).
 LISTEN_IP=0.0.0.0
-is_local_ip "$AGENT_IP" && LISTEN_IP="$AGENT_IP"
 
 SERVICE=agent_core
-[ ! -e /etc/systemd/system/agent_core.service ] || SERVICE="gse-agent-$SERVER_ID"
+if [ -e /etc/systemd/system/agent_core.service ]; then
+	if [ -n "$EXISTING_SERVICE" ]; then SERVICE="$EXISTING_SERVICE"; else SERVICE="gse-agent-$SERVER_ID"; fi
+fi
 cat > "$AGENT_DIR/Cfg/Config.pm" <<EOF
 %Cfg::Config = (
 	logfile => '$(pq "$AGENT_DIR")/agent_core.log',
