@@ -381,6 +381,7 @@ sub agent_event_json
 	return JSON::PP->new->ascii->canonical->encode($event);
 }
 
+# Returns 1 when the event needs no more sending (the panel took it, or refused it for good), 0 to keep it queued.
 sub send_agent_event
 {
 	my ($event) = @_;
@@ -398,7 +399,15 @@ sub send_agent_event
 		'X-GSP-Agent-Signature' => $signature,
 		Content => $body
 	);
-	return ($response && $response->is_success) ? 1 : 0;
+	return 1 if($response && $response->is_success);
+	# HTTP 400: the panel refuses this event itself (a type or field it does not accept). Sending it
+	# again cannot help, so it is logged and dropped instead of staying in the queue for ever.
+	if($response && $response->code == 400)
+	{
+		logger "The panel refused agent event " . ($event->{event_type} // '') . ": " . $response->decoded_content;
+		return 1;
+	}
+	return 0;
 }
 
 sub append_agent_event_queue
@@ -465,107 +474,6 @@ sub queue_agent_event
 	}
 	append_agent_event_queue($event);
 	return 0;
-}
-
-sub agent_event_state_path
-{
-	my ($home_id) = @_;
-	$home_id =~ s/[^0-9]//g;
-	return Path::Class::File->new(AGENT_EVENTS_DIR, "state-$home_id.kv");
-}
-
-sub read_agent_event_state
-{
-	my ($home_id) = @_;
-	my %state;
-	my $file = agent_event_state_path($home_id);
-	return \%state unless(-e $file);
-	open(STATE, '<', $file) or return \%state;
-	while(my $line = <STATE>)
-	{
-		chomp($line);
-		next unless($line =~ /^([^=]+)=(.*)$/);
-		$state{$1} = $2;
-	}
-	close(STATE);
-	return \%state;
-}
-
-sub write_agent_event_state
-{
-	my ($home_id, $state) = @_;
-	mkpath(AGENT_EVENTS_DIR) unless(-d AGENT_EVENTS_DIR);
-	my $file = agent_event_state_path($home_id);
-	open(STATE, '>', $file) or return 0;
-	foreach my $key (sort keys %$state)
-	{
-		my $value = defined($state->{$key}) ? $state->{$key} : "";
-		$value =~ s/[\r\n]//g;
-		print STATE "$key=$value\n";
-	}
-	close(STATE);
-	return 1;
-}
-
-sub record_server_state_transition
-{
-	my ($status_info) = @_;
-	return unless(ref($status_info) eq 'HASH');
-	my $home_id = $status_info->{home_id};
-	return unless(defined($home_id) && $home_id =~ /^\d+$/);
-	my $previous = read_agent_event_state($home_id);
-	my $current_status = $status_info->{status} || "UNKNOWN";
-	my $previous_status = $previous->{status} || "";
-	my $now = time();
-	my ($event_type, $severity);
-	if(($status_info->{restart_reason} || "") eq "automatic_restart" && !($previous->{autorestart_pending} || 0))
-	{
-		($event_type, $severity) = ("automatic_restart_started", "warning");
-		$previous->{autorestart_pending} = 1;
-	}
-	elsif(($previous->{autorestart_pending} || 0) && $current_status eq "ONLINE")
-	{
-		($event_type, $severity) = ("automatic_restart_succeeded", "info");
-		delete $previous->{autorestart_pending};
-	}
-	elsif(($previous->{autorestart_pending} || 0) && $current_status eq "UNRESPONSIVE")
-	{
-		($event_type, $severity) = ("automatic_restart_failed", "error");
-		delete $previous->{autorestart_pending};
-	}
-	elsif($previous_status eq "ONLINE" && $current_status eq "OFFLINE")
-	{
-		($event_type, $severity) = ("server_crash_detected", "warning");
-	}
-	elsif($previous_status ne "ONLINE" && $current_status eq "ONLINE")
-	{
-		($event_type, $severity) = ("server_start_confirmed", "info");
-	}
-	elsif($current_status eq "UNRESPONSIVE" && $previous_status ne "UNRESPONSIVE")
-	{
-		($event_type, $severity) = ("server_unresponsive", "warning");
-	}
-	elsif($current_status eq "WARNING" && $previous_status ne "WARNING")
-	{
-		$event_type = $status_info->{process_running} ? "server_process_found_without_port" : "server_port_found_without_managed_process";
-		$severity = "warning";
-	}
-	elsif(($previous_status eq "WARNING" || $previous_status eq "UNRESPONSIVE") && $current_status eq "ONLINE")
-	{
-		($event_type, $severity) = ("server_port_restored", "notice");
-	}
-	if($event_type)
-	{
-		my $last_sent = $previous->{"sent_$event_type"} || 0;
-		if($previous_status ne $current_status || ($now - $last_sent) > 900)
-		{
-			queue_agent_event($event_type, $severity, $status_info);
-			$previous->{"sent_$event_type"} = $now;
-		}
-	}
-	$previous->{status} = $current_status;
-	$previous->{updated_at} = $now;
-	write_agent_event_state($home_id, $previous);
 }
 
 # Rotate the log file
@@ -2286,32 +2194,6 @@ sub get_status_hint_path
 	return Path::Class::File->new(GAME_STARTUP_DIR, "status-$home_id");
 }
 
-sub write_status_hint
-{
-	my ($home_id, $state) = @_;
-	my $hint_file = get_status_hint_path($home_id);
-	if(open(STATUSHINT, '>', $hint_file))
-	{
-		print STATUSHINT time() . "," . $state;
-		close(STATUSHINT);
-	}
-}
-
-sub read_status_hint
-{
-	my ($home_id) = @_;
-	my $hint_file = get_status_hint_path($home_id);
-	return (0, "") unless(-e $hint_file);
-	open(STATUSHINT, '<', $hint_file) or return (0, "");
-	my $line = <STATUSHINT>;
-	close(STATUSHINT);
-	chomp($line);
-	my ($timestamp, $state) = split(/,/, $line, 2);
-	$timestamp = 0 unless(defined($timestamp) && $timestamp =~ /^\d+$/);
-	$state = "" unless(defined($state));
-	return ($timestamp, $state);
-}
-
 # Return the two authoritative desired-state marker paths for one management home.
 sub desired_state_paths_without_decrypt
 {
@@ -3150,6 +3032,7 @@ sub gm {
 		kill_pid        => \&GameManagerLinux::kill_pid,
 		launch          => \&gm_launch,
 		log             => sub { logger($_[0]); },
+		report_event    => \&queue_agent_event,   # state changes go to the panel as agent events
 		startup_timeout => 300,   # 5 minutes from launch; a server's start_timeout overrides it
 		restart_limit   => 5,
 		restart_window  => 1800,
@@ -3357,18 +3240,7 @@ sub universal_start_without_decrypt
 	$GM_WINDOW{$home_id} = time();
 	my $gm_result = gm()->start($home_id, command => $command, workdir => $game_binary_dir, port => $server_port);
 	logger "Start for HOME ID:$home_id returned " . ($gm_result->{ok} ? "started" : "not started: $gm_result->{reason}") . ".";
-	queue_agent_event("server_process_started", "info", {
-		home_id => $home_id,
-		game_home_path => $home_path,
-		game_root => $game_root,
-		ip => $server_ip,
-		game_port => $server_port,
-		screen_session_name => $screen_id,
-		tracked_pid => $gm_result->{pid} || "",
-		actual_process_state => "starting",
-		actual_port_state => "pending_validation",
-		message => "Server launched; the game monitor confirms the port within 5 minutes."
-	}) if($gm_result->{ok});
+	# The game manager reports server_start_confirmed when the port answers (or server_start_failed).
 	chdir AGENT_RUN_DIR;
 	return $gm_result->{ok} ? 1 : -14;
 }
@@ -3762,29 +3634,11 @@ sub stop_server_without_decrypt
 	logger "Stop request received for HOME ID:$home_id.";
 	gm_remember_home($home_id, $home_path) if(defined($home_path) && -d $home_path);
 	$GM_WINDOW{$home_id} = time();
+	# The game manager reports the stop (or a port still in use) to the panel as an agent event.
 	my $stop = gm()->stop($home_id);
 	unlink(Path::Class::File->new(GAME_STARTUP_DIR, "$server_ip-$server_port")) if(defined($server_ip) && defined($server_port));
-	if($stop->{ok})
-	{
-		queue_agent_event("server_stop_confirmed", "info", {
-			home_id => $home_id,
-			ip => $server_ip,
-			game_port => $server_port,
-			actual_process_state => "stopped",
-			actual_port_state => "closed",
-			message => "Server stopped and its port is free."
-		});
-		return 0;
-	}
+	return 0 if($stop->{ok});
 	logger "Server $server_ip:$server_port could not be fully stopped: " . ($stop->{reason} || "port $server_port still in use");
-	queue_agent_event("server_unresponsive", "error", {
-		home_id => $home_id,
-		ip => $server_ip,
-		game_port => $server_port,
-		actual_process_state => "unknown",
-		actual_port_state => $stop->{port_open} ? "listening" : "closed",
-		message => $stop->{reason} || "Server remained active after stop."
-	});
 	return 1;
 }
 
