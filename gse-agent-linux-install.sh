@@ -223,7 +223,6 @@ if [ -e /etc/systemd/system/agent_core.service ]; then
 fi
 cat > "$AGENT_DIR/Cfg/Config.pm" <<EOF
 %Cfg::Config = (
-	logfile => '$(pq "$AGENT_DIR")/agent_core.log',
 	listen_port => '$AGENT_PORT',
 	listen_ip => '$LISTEN_IP',
 	version => 'v1.4',

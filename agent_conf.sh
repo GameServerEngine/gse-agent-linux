@@ -209,7 +209,6 @@ ftp_method_q="$(perl_quote "$ftp_method")"
 
 cat > "$cfgfile" <<EOF
 %Cfg::Config = (
-	logfile => '${install_dir_q}/agent_core.log',
 	listen_port => '${listen_port_q}',
 	listen_ip => '${listen_ip_q}',
 	version => '${DEFAULT_AGENT_VERSION}',
