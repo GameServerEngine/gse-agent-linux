@@ -233,6 +233,19 @@ The Windows agent uses the same Pure-FTPd virtual-user command model through Cyg
 
 Set `manages_ftp` to `0` if FTP accounts are managed outside the agent.
 
+## FastDL Sync
+
+The RPC `fastdl_sync` (encrypted params: `home_id`, `game_type` = `source`, `gmod` or `goldsrc`, `target`, `excludes`) builds a download folder for one game home so players can download maps and models from a separate file server instead of the game server. The rules follow LinuxGSM's `fastdl` command. The code is `GSE/FastDlSync.pm` (same file in the Windows agent); test: `tests/fastdl_sync_test.pl`.
+
+- The agent finds the game folder from its own records (the `home_id`), never from a path in the request. Symlinks are never followed.
+- Staging folder: `<agent dir>/fastdl/<home_id>/`, outside the customer's home. Its file list is kept in `<agent dir>/fastdl/<home_id>.index.json`.
+- Source: `maps materials models particles sound resource`, plus `custom/<name>/` with that prefix removed. GMod (inside `garrysmod/`): the same plus `lua`, and `addons/<name>/` with that prefix removed. GoldSrc: top-level `*.wad` plus `maps models sound sprites gfx overviews`. `maps/workshop` is skipped and only client file types are copied.
+- Source and GMod files become `*.bz2` (files over 150 MB stay as they are); GoldSrc files are not compressed. Only new or changed files (size and time) are copied again, and staged files whose source is gone are removed.
+- `excludes`: space-separated globs, matched against the staged name without `.bz2` (for example `*.vtf maps/test*`).
+- `target` = `user@host:/path/`: the staging folder is sent with `rsync --delete` over ssh. The agent uses only its own key `<agent dir>/fastdl/id_ed25519`; if the file is missing the reply says so. rsync stops after 30 minutes.
+- `target` empty: the alias `gse_<home_id>` is added for the existing FastDownload daemon, which then serves the staging folder.
+- Reply: `files`, `bytes`, `compressed`, `pruned`, `pushed` (0 or 1), `message`.
+
 ## Troubleshooting
 
 Authentication failed or Panel shows agent offline:
