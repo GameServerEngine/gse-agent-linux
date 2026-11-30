@@ -2,7 +2,7 @@ use strict;
 use warnings;
 # Checks the Linux restic argv allowlist against the same rules the Windows agent uses.
 # It extracts the path and argv subs from agent_core.pl, so it runs without the agent's CPAN modules.
-my $src_file = shift @ARGV or die "usage: validate_restic_argv_allowlist.pl agent_core.pl\n";
+my $src_file = shift(@ARGV) // 'agent_core.pl';
 open my $fh, '<', $src_file or die "open: $!";
 my $src = do { local $/; <$fh> };
 delete $ENV{GAME_HOME_ROOT};    # test the default root

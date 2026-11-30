@@ -4,7 +4,7 @@ use Cwd ();
 use File::Glob qw(bsd_glob GLOB_NOSORT);
 use File::Temp qw(tempdir);
 # Tests wildcard log resolution (resolve_latest_log_match) extracted from agent_core.pl.
-my $src_file = shift @ARGV or die "usage: validate_get_log_wildcard.pl agent_core.pl\n";
+my $src_file = shift(@ARGV) // 'agent_core.pl';
 open my $fh, '<', $src_file or die "open: $!";
 my $src = do { local $/; <$fh> };
 my ($subs) = $src =~ /(^sub log_path_has_wildcards\b.*?)(?=^### Return -10)/ms or die "no subs block";

@@ -28,11 +28,13 @@ require_absent_active() {
 	fi
 }
 
-# GameManager.pm is the same file as in the Windows agent; its Windows defaults are expected there.
+# GameManager.pm and the lifecycle contract are the same files as in the Windows agent; their Windows
+# parts are expected there.
 require_absent_regex_active() {
 	local pattern="$1"
 	if matches="$(git -C "$repo_root" grep -nE -- "$pattern" -- . \
 		':(exclude)GameManager.pm' \
+		':(exclude)docs/GAME_SERVER_LIFECYCLE_CONTRACT.md' \
 		':(exclude)docs/codex-history/**' \
 		':(exclude)docs/agent-modernization-step-1-divergence-report.md' 2>/dev/null)"; then
 		printf '%s\n' "$matches" >&2
@@ -95,7 +97,7 @@ require_text "$repo_root/install.sh" "systemctl disable"
 require_text "$repo_root/install.sh" "rm -f \"\$unit_path\""
 
 require_text "$repo_root/agent_core.pl" 'my $os = `uname -sr 2>/dev/null`;'
-require_text "$repo_root/agent_core.pl" "clear_pid_metadata(\$home_id);"
+require_text "$repo_root/agent_core.pl" "my \$stop = gm()->force_stop(\$home_id);"
 require_text "$repo_root/agent_core.pl" "SteamCMD is unavailable. Expected bundled bootstrap executable"
 require_text "$repo_root/agent_core.pl" "SteamCMD bootstrap missing from source payload"
 require_text "$repo_root/agent_core_run" "restore_missing_steamcmd_bootstrap"
