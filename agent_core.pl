@@ -51,6 +51,7 @@ use Sys::Hostname qw(hostname);
 use GameManager;        # start, stop and monitor rules, shared with the Windows agent
 use GameManagerLinux;   # Linux process and port checks for GameManager
 use GSE::Container::Runtime; # opt-in Docker container boundary, shared with the Windows agent
+use GSE::LockList qw(build_lock_list); # XML lock list plus executables of a home (same file as the Windows agent)
 use GSE::Resource::Inventory qw(collect_linux_inventory); # read-only hardware inventory (Phase 2)
 
 # Compression tools
@@ -3545,36 +3546,22 @@ sub lock_additional_files_logic{
 
 	logger "Locking additional files specified in the XML.";
 
-	my $commandStr = "";
+	# XML list plus the executables of the home (when the Panel asked for them). Unsafe lines are dropped.
 	$filesToLock = startup_comma_format_to_multiline($filesToLock);
 	$filesToLock = replace_Env_Vars("", "", $homedir, $filesToLock);
-	my @filesToProcess = split /[\r\n]+/, $filesToLock;
-	foreach my $line (@filesToProcess) {
-		my $fullPath = $homedir . "/" . $line;
-		if($action eq "lock"){
-			if(defined $returnType && $returnType eq "str"){
-				$commandStr .= "echo '".$SUDOPASSWD."' | sudo -S -p \" \" sh -c \"" . secure_path_without_decrypt("chattr+i", $fullPath, $returnType) . "\" > /dev/null 2>&1" . "\n";
-				$commandStr .= "echo '".$SUDOPASSWD."' | sudo -S -p \" \" sh -c \"" . secure_path_without_decrypt("chattr+i", $line, $returnType) . "\" > /dev/null 2>&1" . "\n";
-			}else{
-				secure_path_without_decrypt("chattr+i", $fullPath);
-				secure_path_without_decrypt("chattr+i", $line);
-			}
+	my $chattr_action = ($action eq "lock") ? "chattr+i" : "chattr-i";
+	my $returnString = (defined $returnType && $returnType eq "str");
+
+	my $commandStr = "";
+	foreach my $relative (build_lock_list($homedir, $filesToLock, 'linux')){
+		my $fullPath = $homedir . "/" . $relative;
+		if($returnString){
+			$commandStr .= "echo '".$SUDOPASSWD."' | sudo -S -p \" \" sh -c \"" . secure_path_without_decrypt($chattr_action, $fullPath, $returnType) . "\" > /dev/null 2>&1" . "\n";
 		}else{
-			if(defined $returnType && $returnType eq "str"){
-				$commandStr .= "echo '".$SUDOPASSWD."' | sudo -S -p \" \" sh -c \"" . secure_path_without_decrypt("chattr-i", $fullPath, $returnType) . "\" > /dev/null 2>&1" . "\n";
-				$commandStr .= "echo '".$SUDOPASSWD."' | sudo -S -p \" \" sh -c \"" . secure_path_without_decrypt("chattr-i", $line, $returnType) . "\" > /dev/null 2>&1" . "\n";
-			}else{
-				secure_path_without_decrypt("chattr-i", $fullPath);
-				secure_path_without_decrypt("chattr-i", $line);
-			}
+			secure_path_without_decrypt($chattr_action, $fullPath);
 		}
 	}
-
-	if($commandStr ne ""){
-		return $commandStr;
-	}
-
-	return "";
+	return $commandStr;
 }
 
 
@@ -3778,7 +3765,9 @@ sub start_rsync_install
 
 	my $log_file = Path::Class::File->new(SCREEN_LOGS_DIR, "screenlog.$screen_id");
 
+	# Locked files cannot be replaced: unlock before the update, lock again after it.
 	if(defined $filesToLockUnlock && $filesToLockUnlock ne ""){
+		$precmd .= "\n" . lock_additional_files_logic($home_path, $filesToLockUnlock, "unlock", "str");
 		$postcmd .= "\n" . lock_additional_files_logic($home_path, $filesToLockUnlock, "lock", "str");
 	}
 
@@ -3963,7 +3952,9 @@ sub steam_cmd_without_decrypt
 
 	my $postcmd_mod = $postcmd;
 
+	# Locked files cannot be replaced: unlock before the update, lock again after it.
 	if(defined $filesToLockUnlock && $filesToLockUnlock ne ""){
+		$precmd .= "\n" . lock_additional_files_logic($home_path, $filesToLockUnlock, "unlock", "str");
 		$postcmd_mod .= "\n" . lock_additional_files_logic($home_path, $filesToLockUnlock, "lock", "str");
 	}
 
