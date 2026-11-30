@@ -4486,6 +4486,63 @@ sub process_window {
     return \%out;
 }
 
+# Full path of the program file of every process: pid => path (from /proc/<pid>/exe; unreadable ones are left out).
+sub status_read_proc_exe
+{
+	my %exe;
+	opendir(my $dh, '/proc') or return \%exe;
+	foreach my $pid (grep { /^\d+$/ } readdir($dh))
+	{
+		my $path = readlink("/proc/$pid/exe");
+		$exe{$pid} = $path if defined $path;
+	}
+	closedir($dh);
+	return \%exe;
+}
+
+# Process ids whose program file is inside a folder. A launcher can start the real game outside its own
+# process tree (it exits, or the game detaches), so the folder is the second way to find the game.
+# $paths is pid => full path of the program file. Windows paths ignore case and use either slash.
+sub status_pids_under_dir
+{
+	my ($dir, $paths, $ignore_case) = @_;
+	return () unless (defined $dir && $dir ne '' && ref $paths eq 'HASH');
+	my $prefix = $dir;
+	$prefix =~ s{\\}{/}g;
+	$prefix =~ s{/+$}{};
+	$prefix = lc $prefix if $ignore_case;
+	my @found;
+	foreach my $pid (keys %$paths)
+	{
+		my $path = $paths->{$pid};
+		next unless defined $path;
+		$path =~ s{\\}{/}g;
+		$path = lc $path if $ignore_case;
+		push @found, $pid if index($path, "$prefix/") == 0;
+	}
+	return sort { $a <=> $b } @found;
+}
+
+# The game key of a server (for example "arma2oa_win32"), from the startup file written when it was started.
+# Empty when there is none. A startup file is "<home id>,<path>,<exe>,<run dir>,,<port>,<ip>,<cpu>,<nice>,,,<game key>,<log>".
+sub status_game_key
+{
+	my ($startup_dir, $home_id) = @_;
+	opendir(my $dh, $startup_dir) or return '';
+	my @files = grep { !/^\./ && -f "$startup_dir/$_" } readdir($dh);
+	closedir($dh);
+	foreach my $file (@files)
+	{
+		open(my $fh, '<', "$startup_dir/$file") or next;
+		my $line = <$fh>;
+		close($fh);
+		next unless defined $line;
+		my @f = split(/,/, $line, 13);
+		return $f[11] if (@f >= 12 && $f[0] eq $home_id && $f[11] =~ /^[\w.-]+$/);
+	}
+	return '';
+}
+
 sub status_sample
 {
 	return "Bad Encryption Key" unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
@@ -4501,7 +4558,8 @@ sub status_sample
 	my ($ticks1, $name1, $parent1, $detail1) = status_read_proc_ticks();
 	my $start = Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC());
 	my $volume1 = status_volume_window();
-	my $running = status_running_homes($parent1);
+	my $exe1 = status_read_proc_exe();
+	my $running = status_running_homes($parent1, $exe1);
 	my %before = status_container_usage({}, 0, $ticks1, $name1);
     status_merge_container_pids($running, \%before);
     my @game_pids = map { @{ $_->{pids} } } values %$running;
@@ -4532,7 +4590,7 @@ sub status_sample
 	my %containers = status_container_usage(\%cpu_delta, $cpu_scale, $rss, $name2);
 	# Ticks one core gives in the window: $window counts the ticks of every core.
 	my $core_ticks = $elapsed * POSIX::sysconf(POSIX::_SC_CLK_TCK());
-	my $last = status_running_homes($parent2);
+	my $last = status_running_homes($parent2, status_read_proc_exe());
 	status_merge_container_pids($last, \%containers);
 	my @homes = status_home_lines($running, \%cpu_delta, $cpu_scale, $rss, \%containers, $threads1, $threads2, $core_ticks, $last, $detail1, $detail2, $elapsed);
 	my @container_lines = status_container_lines(\%containers, \%before, $detail1, $detail2, $elapsed);
@@ -4621,7 +4679,7 @@ sub status_sample
 # pids are the game process and the bot with all their children; empty when the server is stopped.
 sub status_running_homes
 {
-	my ($parent) = @_;
+	my ($parent, $exe) = @_;
 	my %homes = gm_known_homes();
 	my %running;
 	foreach my $id (keys %homes)
@@ -4629,10 +4687,14 @@ sub status_running_homes
 		next unless (-e "$homes{$id}/status");
 		my $state = gm()->read_state($id);
 		my $bot = gm()->read_state("$id-bot");
+		my @tree = (status_pid_tree($state->{pid}, $parent), status_pid_tree($bot->{pid}, $parent));
+		# Only while the server is running; a stopped server has no process to find.
+		my @in_folder = $state->{pid} ? status_pids_under_dir($homes{$id}, $exe, 0) : ();
+		foreach my $pid (@in_folder) { push @tree, status_pid_tree($pid, $parent); }
 		$running{$id} = {
 			dir   => $homes{$id},
 			state => $state->{state},
-			pids  => [ pid_union(status_pid_tree($state->{pid}, $parent), status_pid_tree($bot->{pid}, $parent)) ],
+			pids  => [ pid_union(@tree) ],
 		};
 	}
 	return \%running;
@@ -4772,6 +4834,10 @@ sub status_home_lines
 		my $raw = process_window($home->{pids}, $last->{$id}{pids} || [], $first_detail, $last_detail, $elapsed);
         $raw->{thread_rate} = $main if defined $main && defined $raw->{cpu_seconds};
         $raw->{version} = 2;
+        $raw->{home_id} = $id + 0;
+        my $game_key = status_game_key(GAME_STARTUP_DIR, $id);
+        $game_key = container_read_control_file_without_decrypt($id, 'game_key') if ($game_key eq '' && $home->{container});
+        $raw->{game_key} = $game_key if $game_key =~ /^[\w.-]+$/;
         $raw->{backend} = $home->{container} ? 'docker' : 'native';
         my $build = status_install_build($home->{dir});
         $raw->{build} = $build if defined $build;
