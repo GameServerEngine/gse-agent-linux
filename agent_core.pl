@@ -68,7 +68,7 @@ use constant AGENT_IP	   => $Cfg::Config{listen_ip};
 # One fixed log name on every agent, Linux and Windows alike: the panel reads ./agent_core.log. It is not a setting.
 use constant AGENT_LOG_FILE => AGENT_RUN_DIR . '/agent_core.log';
 use constant AGENT_PORT	 => $Cfg::Config{listen_port};
-use constant AGENT_CODE_VERSION => 'gse-linux-agent-1.11.0';
+use constant AGENT_CODE_VERSION => '1.11.0';
 use constant AGENT_VERSION  => AGENT_CODE_VERSION;
 use constant AGENT_PROTOCOL_VERSION => 1;
 use constant STEAM_DL_LIMIT => $Cfg::Config{steam_dl_limit};
@@ -991,6 +991,8 @@ my $d = Frontier::Daemon::GSP::Forking->new(
 				 agent_resource_snapshot			=> \&agent_resource_snapshot,
 				 agent_hardware_inventory			=> \&agent_hardware_inventory,
 				 agent_version					=> \&agent_version,
+				 diag_capabilities			=> \&diag_capabilities,
+				 diag_run					=> \&diag_run,
 				 exec						 	=> \&exec,
 				 clone_home				   		=> \&clone_home,
 				 remove_home					=> \&remove_home,
@@ -5949,6 +5951,26 @@ sub agent_version
 	my $os = `uname -sr 2>/dev/null`;
 	chomp($os);
 	return component_update_response(success => 1, status => 'ok', agent_version => AGENT_VERSION, protocol_version => AGENT_PROTOCOL_VERSION, os => $os, install_path => AGENT_RUN_DIR);
+}
+
+# The standard reply for a method this host cannot run. The panel reads status 'unsupported'.
+sub unsupported_on_this_host_response
+{
+	return component_update_response(success => 0, status => 'unsupported', message => 'Not supported on this host');
+}
+
+sub diag_capabilities
+{
+	return component_update_response(success => 0, status => 'bad_encryption', message => 'Bad Encryption Key')
+		unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
+	return unsupported_on_this_host_response();
+}
+
+sub diag_run
+{
+	return component_update_response(success => 0, status => 'bad_encryption', message => 'Bad Encryption Key')
+		unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
+	return unsupported_on_this_host_response();
 }
 
 sub agent_resource_snapshot

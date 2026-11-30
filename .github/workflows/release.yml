@@ -32,7 +32,7 @@ jobs:
           set -euo pipefail
           CUR=$(tr -d '[:space:]' < VERSION)
           if [ -z "$CUR" ]; then echo 'VERSION is empty' >&2; exit 1; fi
-          if ! grep -qF "gse-linux-agent-$CUR'" agent_core.pl; then echo "AGENT_CODE_VERSION does not match VERSION ($CUR)" >&2; exit 1; fi
+          if ! grep -qF "AGENT_CODE_VERSION => '$CUR'" agent_core.pl; then echo "AGENT_CODE_VERSION does not match VERSION ($CUR)" >&2; exit 1; fi
           NEW="$CUR"
           if [ "$BRANCH" = "testing" ]; then
             # testing never bumps: it releases the VERSION that was set on working.
