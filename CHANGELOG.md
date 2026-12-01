@@ -2,7 +2,7 @@
 
 Each fixed issue gets an entry under the version that shipped it: a one-line title, then the cause and the fix in plain language, written so a customer can follow it.
 
-## Unreleased
+## 1.13.1 (2026-12-01)
 
 - **Executables and libraries were locked even though the game XML did not list them:** every start, restart and update locked all executables and libraries of the game folder (the Panel's `{LOCK_EXECUTABLES}` line). Fix: the agent now locks only the files named in the game XML `<lock_files>` tag (`GSE::LockList`, the same file as in the Windows agent); the old line from an older Panel is ignored.
 
