@@ -51,6 +51,7 @@ use Sys::Hostname qw(hostname);
 use GameManager;        # start, stop and monitor rules, shared with the Windows agent
 use GameManagerLinux;   # Linux process and port checks for GameManager
 use GSE::Container::Runtime; # opt-in Docker container boundary, shared with the Windows agent
+use GSE::FastDlSync ();  # FastDL staging folder and rsync push (same file as the Windows agent)
 use GSE::LockList qw(build_lock_list); # XML lock list plus executables of a home (same file as the Windows agent)
 use GSE::Resource::Inventory qw(collect_linux_inventory); # read-only hardware inventory (Phase 2)
 
@@ -69,7 +70,7 @@ use constant AGENT_IP	   => $Cfg::Config{listen_ip};
 # One fixed log name on every agent, Linux and Windows alike: the panel reads ./agent_core.log. It is not a setting.
 use constant AGENT_LOG_FILE => AGENT_RUN_DIR . '/agent_core.log';
 use constant AGENT_PORT	 => $Cfg::Config{listen_port};
-use constant AGENT_CODE_VERSION => '1.12.0';
+use constant AGENT_CODE_VERSION => '1.13.0';
 use constant AGENT_VERSION  => AGENT_CODE_VERSION;
 use constant AGENT_PROTOCOL_VERSION => 1;
 use constant STEAM_DL_LIMIT => $Cfg::Config{steam_dl_limit};
@@ -1013,6 +1014,7 @@ my $d = Frontier::Daemon::GSP::Forking->new(
 				 fastdl_status					=> \&fastdl_status,
 				 fastdl_get_aliases				=> \&fastdl_get_aliases,
 				 fastdl_add_alias				=> \&fastdl_add_alias,
+				 fastdl_sync					=> \&fastdl_sync,
 				 fastdl_del_alias				=> \&fastdl_del_alias,
 				 fastdl_get_info				=> \&fastdl_get_info,
 				 fastdl_create_config			=> \&fastdl_create_config,
@@ -5863,6 +5865,12 @@ sub fastdl_add_alias
 {
 	return "Bad Encryption Key" unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
 	my ($alias,$home,$match_file_extension,$match_client_ip) = decrypt_params(@_);
+	return fastdl_add_alias_without_decrypt($alias,$home,$match_file_extension,$match_client_ip);
+}
+
+sub fastdl_add_alias_without_decrypt
+{
+	my ($alias,$home,$match_file_extension,$match_client_ip) = @_;
 	if(!-e FD_ALIASES_DIR)
 	{
 		if(!mkdir FD_ALIASES_DIR)
@@ -5885,6 +5893,39 @@ sub fastdl_add_alias
 		close(ALIAS);
 		return restart_fastdl_without_decrypt();
 	}
+}
+
+# Builds the FastDL staging folder of one game home (and pushes it when a target is given).
+# Params: home_id, game_type (source|gmod|goldsrc), target ("user@host:/path/" or empty), excludes (globs).
+sub fastdl_sync
+{
+	return "Bad Encryption Key" unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
+	my ($home_id, $game_type, $target, $excludes) = decrypt_params(@_);
+	$target = '' unless defined $target;
+	unless(defined $home_id && $home_id =~ /^\d+$/)
+	{
+		return { files => 0, bytes => 0, compressed => 0, pruned => 0, pushed => 0, message => 'Bad home id' };
+	}
+
+	my $fastdl_root = Path::Class::Dir->new(AGENT_RUN_DIR, 'fastdl')->stringify;
+	mkdir $fastdl_root unless(-d $fastdl_root);
+	my $result = GSE::FastDlSync::fastdl_sync(
+		game_type  => $game_type,
+		home       => gm_home_dir($home_id),   # from the agent's own records, never from the request
+		stage      => "$fastdl_root/$home_id",
+		index_file => "$fastdl_root/$home_id.index.json",
+		excludes   => $excludes,
+		target     => $target,
+		key_file   => "$fastdl_root/id_ed25519",
+	);
+	# Without a target the existing daemon serves the staging folder.
+	# The daemon restarts when an alias is written, so write it only when it is not there yet.
+	my $alias_file = Path::Class::File->new(FD_ALIASES_DIR, "gse_$home_id");
+	if($target eq '' && $result->{files} > 0 && !-e $alias_file)
+	{
+		fastdl_add_alias_without_decrypt("gse_$home_id", "$fastdl_root/$home_id", '', '');
+	}
+	return $result;
 }
 
 sub fastdl_get_info
