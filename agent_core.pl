@@ -53,6 +53,8 @@ use GameManagerLinux;   # Linux process and port checks for GameManager
 use GSE::Container::Runtime; # opt-in Docker container boundary, shared with the Windows agent
 use GSE::FastDlSync ();  # FastDL staging folder and rsync push (same file as the Windows agent)
 use GSE::LockList qw(build_lock_list); # XML lock list plus executables of a home (same file as the Windows agent)
+use GSE::Installation ();        # native rsync install, contract v2 (same file as the Windows agent)
+use GSE::InstallationAdapter (); # the Linux half of it: ownership, locks, process termination
 use GSE::Resource::Inventory qw(collect_linux_inventory); # read-only hardware inventory (Phase 2)
 
 # Compression tools
@@ -946,6 +948,33 @@ if(CONTAINER_RUNTIME_ENABLED)
 	}
 }
 
+# Hands the Linux installation adapter what lives in this file: the run directory, the file-lock code and the ownership code.
+# set_path_ownership gets skipChattr = 1: only the files the XML lists are unlocked, never the whole home.
+my $installation_group = sub {
+	return SERVER_RUNNER_USER unless(defined LINUX_USER_PER_GAME_SERVER && LINUX_USER_PER_GAME_SERVER eq "1");
+	my $user = `whoami`;
+	chomp $user;
+	return $user;
+};
+GSE::InstallationAdapter::configure(
+	run_dir => AGENT_RUN_DIR . '',
+	prepare_destination => sub {
+		my ($gamefiles) = @_;
+		mkpath($gamefiles) unless(-d $gamefiles);
+		return 0 unless(-d $gamefiles);
+		set_path_ownership(get_path_owner($gamefiles), $installation_group->(), $gamefiles, 1);
+		return 1;
+	},
+	apply_permissions => sub {
+		my ($management_home, $gamefiles, $exec_path) = @_;
+		chmod(0755, $exec_path) if($exec_path ne '' && -f $exec_path);
+		set_path_ownership(get_path_owner($gamefiles), $installation_group->(), $gamefiles, 1);
+		return 1;
+	},
+	unlock_files => sub { lock_additional_files_logic($_[0], $_[1], "unlock"); return 1; },
+	lock_files   => sub { lock_additional_files_logic($_[0], $_[1], "lock"); return 1; },
+);
+
 my $d = Frontier::Daemon::GSP::Forking->new(
 			 methods => {
 					 is_screen_running				=> \&is_screen_running,
@@ -1001,6 +1030,9 @@ my $d = Frontier::Daemon::GSP::Forking->new(
 				 restic_job_start				=> \&restic_job_start,
 				 restic_job_status				=> \&restic_job_status,
 				 start_rsync_install			=> \&start_rsync_install,
+				 start_rsync_install_v2			=> \&start_rsync_install_v2,
+				 installation_status			=> \&installation_status,
+				 installation_cancel			=> \&installation_cancel,
 				 rsync_progress			   		=> \&rsync_progress,
 				 restart_server			   		=> \&restart_server,
 				 sudo_exec						=> \&sudo_exec,
@@ -3787,6 +3819,51 @@ sub start_rsync_install
 	return 1;
 }
 
+#### Native rsync install, contract v2 (same text in the Linux and the Windows agent) ####
+### Arguments, in this order: home_id, management_home, game_key, rsync_source, exec_folder_path, exec_path,
+### precmd, postcmd, files_to_lock_unlock, protected_files, install_mode (each encrypted), then the encryption check.
+### @return 1 If the installation was accepted (it is not finished: read installation_status).
+### @return 0 If it was rejected (the reason is in installation_status, field last_rejection, and in the agent log).
+### @return -1 If the worker could not be started.
+sub start_rsync_install_v2
+{
+	return "Bad Encryption Key" unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
+	return 0 unless(@_ == 11);
+	my @names = qw(home_id management_home game_key rsync_source exec_folder_path exec_path precmd postcmd files_to_lock_unlock protected_files install_mode);
+	my %request;
+	@request{@names} = decrypt_params(@_);
+	my ($job, $code, $message) = GSE::Installation::accept_job(%request);
+	if(!$job)
+	{
+		logger "Rejected rsync install v2 for home " . (defined $request{home_id} ? $request{home_id} : '?') . ": $code: $message";
+		return 0;
+	}
+	return GSE::Installation::start_job($job) ? 1 : -1;
+}
+
+# The state of one installation: the one named by installation_id, or the latest of the home when it is empty.
+sub installation_status
+{
+	return component_update_response(success => 0, status => 'bad_encryption', message => 'Bad Encryption Key')
+		unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
+	my ($home_id, $installation_id) = decrypt_params(@_);
+	my ($record, $error) = GSE::Installation::read_status($home_id, $installation_id);
+	return component_update_response(success => 0, status => 'not_found', message => $error) unless($record);
+	return component_update_response(success => 1, status => 'ok', GSE::Installation::status_fields($record));
+}
+
+# Stops one installation (not stop_update, which sends Ctrl+C to a screen). Game servers are not touched.
+sub installation_cancel
+{
+	return component_update_response(success => 0, status => 'bad_encryption', message => 'Bad Encryption Key')
+		unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
+	my ($home_id, $installation_id) = decrypt_params(@_);
+	my ($outcome, $record, $error) = GSE::Installation::cancel_job($home_id, $installation_id);
+	my %fields = $record ? GSE::Installation::status_fields($record) : ();
+	return component_update_response(%fields, success => ($outcome eq 'cancelled' || $outcome eq 'cancelling') ? 1 : 0, status => $outcome,
+		message => defined $error ? $error : '');
+}
+
 ### @return PID of the download process if started succesfully.
 ### @return -1 If could not create temporary download directory.
 ### @return -2 If could not create destination directory.
@@ -6048,7 +6125,9 @@ sub agent_version
 		unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
 	my $os = `uname -sr 2>/dev/null`;
 	chomp($os);
-	return component_update_response(success => 1, status => 'ok', agent_version => AGENT_VERSION, protocol_version => AGENT_PROTOCOL_VERSION, os => $os, install_path => AGENT_RUN_DIR);
+	# rsync_install_v2 = 1 and install_contract = 1: this agent accepts start_rsync_install_v2 and answers installation_status and installation_cancel.
+	return component_update_response(success => 1, status => 'ok', agent_version => AGENT_VERSION, protocol_version => AGENT_PROTOCOL_VERSION, os => $os, install_path => AGENT_RUN_DIR,
+		rsync_install_v2 => 1, install_contract => GSE::Installation::CONTRACT_VERSION);
 }
 
 # The standard reply for a method this host cannot run. The panel reads status 'unsupported'.
