@@ -124,3 +124,11 @@ Notes:
 - Crypt::XXTEA is bundled in this repository under Crypt/XXTEA.pm, so libcrypt-xxtea-perl is not required from apt.
 - needrestart messages about services or VM guests are normal package-manager output after dependency installation.
 EOF
+
+# Report which game prerequisites from game-prereqs.json are present on this host (and whether this OS version was ever tested).
+# To install what is missing: sudo perl check_game_prereqs.pl --install
+if [ -f "$(dirname "$0")/check_game_prereqs.pl" ]; then
+	echo
+	echo "Game prerequisite check (game-prereqs.json):"
+	perl "$(dirname "$0")/check_game_prereqs.pl" || true
+fi
