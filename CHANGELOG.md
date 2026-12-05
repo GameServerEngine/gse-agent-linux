@@ -2,6 +2,12 @@
 
 Each fixed issue gets an entry under the version that shipped it: a one-line title, then the cause and the fix in plain language, written so a customer can follow it.
 
+## 1.14.0 (2026-12-05)
+
+- **A failed start did not say why:** the reason was only "Failed to Start: max restarts reached". When the start script ends with an error code it is now "FAILED: launcher exit code N (...)" (5 access denied, 2 and 3 file not found, other codes the number). `GameManager.pm` is the same file in the Windows agent.
+- **New read-only RPC `diagnose_home(home_id)`:** the panel could not see why a home does not start. The agent answers with status, logs and stale flags, the last 40 agent log lines of the home (passwords hidden), wrong owner, missing execute bit, write-protected files outside the lock list, noexec mounts, ports and owners, game processes, memory, disk, recent out-of-memory kills and findings with fix hints (`GSE/Diagnose.pm`, `GSE/DiagnoseLinux.pm`, `tests/diagnose_test.pl`).
+- Windows lock fix: see the Windows changelog (no Linux change).
+
 ## Unreleased
 
 - **Game tester 1.4.0: native rsync installs (`scripts/game-tester/`):** the tester skipped every game that installs through rsync, because the source was a panel setting. It now reads `rsync_source` and `rsync_protect` from the XML (only for a platform whose active installer is rsync; inherited Steam fields are ignored there and the other way round), checks the source with the same rules as the agent, and installs through the agent's own `GSE/Installation.pm`, so flags, validation, protected files and the state machine are the ones the panel's install runs. A failed rsync stays a failure (no SteamCMD fallback) and the post-install script runs only after a verified transfer. Reports now record download, payload validation, post-install, startup, query and clean shutdown separately; a finished download is never reported as a working game. SteamCMD and copy installs behave as before. Tester version only; the agent version is unchanged.
