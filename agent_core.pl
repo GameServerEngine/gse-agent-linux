@@ -52,7 +52,9 @@ use GameManager;        # start, stop and monitor rules, shared with the Windows
 use GameManagerLinux;   # Linux process and port checks for GameManager
 use GSE::Container::Runtime; # opt-in Docker container boundary, shared with the Windows agent
 use GSE::FastDlSync ();  # FastDL staging folder and rsync push (same file as the Windows agent)
-use GSE::LockList qw(build_lock_list); # XML lock list plus executables of a home (same file as the Windows agent)
+use GSE::Diagnose ();      # read-only home check (same file as the Windows agent)
+use GSE::DiagnoseLinux (); # the Linux part of it
+use GSE::LockList qw(build_lock_list save_lock_list load_lock_list); # XML lock list plus executables of a home (same file as the Windows agent)
 use GSE::Installation ();        # native rsync install, contract v2 (same file as the Windows agent)
 use GSE::InstallationAdapter (); # the Linux half of it: ownership, locks, process termination
 use GSE::Resource::Inventory qw(collect_linux_inventory); # read-only hardware inventory (Phase 2)
@@ -72,7 +74,7 @@ use constant AGENT_IP	   => $Cfg::Config{listen_ip};
 # One fixed log name on every agent, Linux and Windows alike: the panel reads ./agent_core.log. It is not a setting.
 use constant AGENT_LOG_FILE => AGENT_RUN_DIR . '/agent_core.log';
 use constant AGENT_PORT	 => $Cfg::Config{listen_port};
-use constant AGENT_CODE_VERSION => '1.13.3';
+use constant AGENT_CODE_VERSION => '1.14.0';
 use constant AGENT_VERSION  => AGENT_CODE_VERSION;
 use constant AGENT_PROTOCOL_VERSION => 1;
 use constant STEAM_DL_LIMIT => $Cfg::Config{steam_dl_limit};
@@ -1014,6 +1016,7 @@ my $d = Frontier::Daemon::GSP::Forking->new(
 				 what_os					  	=> \&what_os,
 				 start_file_download		  	=> \&start_file_download,
 				 lock_additional_files          => \&lock_additional_files,
+				 diagnose_home                  => \&diagnose_home,
 				 is_file_download_in_progress 	=> \&is_file_download_in_progress,
 				 uncompress_file			  	=> \&uncompress_file,
 				 discover_ips					=> \&discover_ips,
@@ -3587,7 +3590,9 @@ sub lock_additional_files_logic{
 	my $returnString = (defined $returnType && $returnType eq "str");
 
 	my $commandStr = "";
-	foreach my $relative (build_lock_list($homedir, $filesToLock, 'linux')){
+	my @relative_paths = build_lock_list($homedir, $filesToLock, 'linux');
+	save_lock_list(lock_list_file($homedir), $action eq "lock" ? @relative_paths : ());
+	foreach my $relative (@relative_paths){
 		my $fullPath = $homedir . "/" . $relative;
 		if($returnString){
 			$commandStr .= "echo '".$SUDOPASSWD."' | sudo -S -p \" \" sh -c \"" . secure_path_without_decrypt($chattr_action, $fullPath, $returnType) . "\" > /dev/null 2>&1" . "\n";
@@ -3599,6 +3604,121 @@ sub lock_additional_files_logic{
 }
 
 
+
+# The locked files of a home are kept in <agent>/locklists/<home path with / and other signs as _>.txt,
+# so diagnose_home knows which write-protected files are in the lock list.
+sub lock_list_file
+{
+	my ($homedir) = @_;
+	(my $name = $homedir) =~ s/[^A-Za-z0-9]+/_/g;
+	return AGENT_RUN_DIR . "/locklists/$name.txt";
+}
+
+# diagnose_home(home_id, encryption check): read-only checks of one home for the panel (GSE::Diagnose, contract 1).
+# The panel sends only the home id; the agent finds the folders itself. Nothing is changed.
+sub diagnose_home
+{
+	return "Bad Encryption Key" unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
+	my ($home_id) = decrypt_params(@_);
+	return { contract => 1, error => 'bad home id' } unless(defined $home_id && $home_id =~ /^\d+\z/);
+	my $home = gm_home_dir($home_id);
+	return { contract => 1, home_id => $home_id, error => 'home folder not found' } unless(-d $home);
+	return GSE::Diagnose::build_report(diagnose_facts($home_id, $home));
+}
+
+# The line the last start wrote into startups/<ip>-<port>, split into fields. Empty hash when there is none.
+sub diagnose_startup_info
+{
+	my ($home_id) = @_;
+	opendir(my $dh, GAME_STARTUP_DIR) or return {};
+	foreach my $name (readdir($dh))
+	{
+		next if($name =~ /^\./ || !open(my $fh, '<', Path::Class::File->new(GAME_STARTUP_DIR, $name)));
+		my $line = <$fh> // '';
+		close($fh);
+		my @f = split(/,/, $line);
+		return { exe => $f[2], port => $f[5], game_key => $f[11] // '', console_log => $f[12] // '' } if(@f > 5 && $f[0] eq $home_id);
+	}
+	return {};
+}
+
+# Text of a file, '' when it cannot be read.
+sub diagnose_read_file
+{
+	my ($path) = @_;
+	open(my $fh, '<', $path) or return '';
+	local $/;
+	my $text = <$fh>;
+	close($fh);
+	return defined $text ? $text : '';
+}
+
+# Text of a command run as root through the agent's sudo (read-only commands only). '' when it fails.
+sub diagnose_run_text
+{
+	my ($command) = @_;
+	my ($out) = gm_run_as($command);
+	return defined $out ? $out : '';
+}
+
+sub diagnose_facts
+{
+	my ($home_id, $home) = @_;
+	my $manager = gm();
+	my $state = $manager->read_state($home_id);
+	my $startup = diagnose_startup_info($home_id);
+
+	my $game_path = "$home/gamefiles";
+	if($startup->{game_key})
+	{
+		my ($ok, $root) = resolve_game_root_without_decrypt($home, $startup->{game_key});
+		$game_path = $root if($ok);
+	}
+	my $exe = $manager->_executable_path($state);
+	my ($home_user) = gm_home_owner($home_id, 0);
+	my $exit_code = $manager->_last_exit_code($home_id);
+
+	(my $quoted_game = $game_path) =~ s/'/'\\''/g;
+	my @lock_files = map { "$home/$_" } load_lock_list(lock_list_file($home), $home, 'linux');
+	my @permissions = GSE::DiagnoseLinux::permission_rows(
+		home_path => $home, game_path => $game_path, exec_file => $exe, home_user => $home_user, lock_files => \@lock_files,
+		lsattr_text => diagnose_run_text("lsattr -- '$quoted_game' 2>/dev/null"), mounts_text => diagnose_read_file('/proc/mounts'));
+
+	my @ports = (defined $state->{port} && $state->{port} =~ /^\d+\z/ && $state->{port} > 0)
+		? GSE::DiagnoseLinux::port_rows($state->{port}, diagnose_run_text('ss -lntup 2>/dev/null')) : ();
+
+	my @game_pids;
+	foreach my $pid ($state->{pid}, $state->{launcher})
+	{
+		next unless($pid && $manager->{pid_alive}->($pid));
+		push @game_pids, $pid, $manager->{child_pids}->($pid);
+	}
+	my %seen;
+	@game_pids = grep { !$seen{$_}++ } @game_pids;
+
+	my $console = $startup->{console_log} // '';
+	my @log_files = (['agent screen log', Path::Class::File->new(SCREEN_LOGS_DIR, 'screenlog.' . create_screen_id(SCREEN_TYPE_HOME, $home_id))->stringify], ['last-start.txt', "$home/last-start.txt"]);
+	unshift @log_files, [$console, "$game_path/$console"] if($console ne '');
+	my @logs = grep { defined } map { GSE::Diagnose::log_entry(@$_) } @log_files;
+
+	my $kernel_log = diagnose_run_text("journalctl -k --since '24 hours ago' --no-pager 2>/dev/null");
+	$kernel_log = diagnose_run_text("dmesg -T 2>/dev/null") if($kernel_log eq '');
+
+	return {
+		os => 'linux', agent_version => AGENT_VERSION, home_id => $home_id, home_path => $home, game_path => $game_path,
+		state => {
+			state => $state->{state}, reason => $state->{reason}, desired => $state->{desired},
+			restarts => scalar(grep { /^\d+\z/ } split(/,/, $state->{crashes} // '')),
+			last_start_at => ($state->{launched_at} || 0) + 0, last_exit_code => defined $exit_code ? $exit_code : '',
+		},
+		logs => \@logs,
+		agent_log => [ GSE::Diagnose::agent_log_lines(AGENT_LOG_FILE, $home_id, 40) ],
+		permissions => \@permissions, ports => \@ports, game_pids => \@game_pids,
+		memory => GSE::DiagnoseLinux::parse_meminfo(diagnose_read_file('/proc/meminfo')),
+		disk => GSE::DiagnoseLinux::parse_df(diagnose_run_text("df -Pk -- '$quoted_game' 2>/dev/null")),
+		events => [ GSE::DiagnoseLinux::parse_oom_lines($kernel_log, 10) ],
+	};
+}
 
 sub startup_comma_format_to_multiline{
 	my ($multiLineVar) = @_;
