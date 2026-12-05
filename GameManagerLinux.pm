@@ -227,16 +227,34 @@ sub port_listening {
 	return parse_ss_listening($out, $port);
 }
 
-# Kills a process and its whole tree, as the Windows agent does.
+# Seconds a stopped game gets to shut itself down before it is killed. A game that is killed outright
+# cannot take itself off the public server lists (Steam, EOS), so it stays listed until they time out.
+use constant STOP_GRACE_SECONDS => 20;
+
+# Stops a process and its whole tree. The tree gets SIGTERM first and up to STOP_GRACE_SECONDS to exit
+# on its own (a game then unregisters from the server lists and saves); whatever is still running after
+# that is killed with SIGKILL. Returns 1 when the signals could be sent.
 sub kill_pid {
-	my ($pid) = @_;
+	my ($pid, %opt) = @_;
 	return 0 unless $pid && $pid =~ /^\d+$/ && $pid > 1;
 	# Never the agent itself (the scheduler child runs this, its parent is the agent).
 	my %agent = map { $_ => 1 } ($$, getppid());
 	return 0 if $agent{$pid};
+	my $grace = defined $opt{grace} ? $opt{grace} : STOP_GRACE_SECONDS;
 	forget_process_table();
 	my @tree = grep { !$agent{$_} } ($pid, child_pids($pid));
-	my ($out, $err) = run_as('kill -KILL ' . join(' ', @tree) . ' 2>/dev/null; true');
+	my ($out, $err) = run_as('kill -TERM ' . join(' ', @tree) . ' 2>/dev/null; true');
+	for my $second (1 .. $grace) {
+		forget_process_table();
+		last unless grep { pid_alive($_) } @tree;
+		sleep 1;
+	}
+	forget_process_table();
+	my @left = grep { pid_alive($_) } @tree;
+	if (@left) {
+		my ($out2, $err2) = run_as('kill -KILL ' . join(' ', @left) . ' 2>/dev/null; true');
+		$err ||= $err2;
+	}
 	forget_process_table();
 	return $err ? 0 : 1;
 }
