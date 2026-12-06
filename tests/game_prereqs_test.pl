@@ -37,6 +37,7 @@ for my $p (@{ $data->{prereqs} }) {
 			like($d->{file} // '', qr/^[A-Za-z0-9._+~-]+\.deb$/, "$id: $d->{file} is a plain file name");
 			like($d->{url} // '', qr{^https?://[A-Za-z0-9._~:/%+-]+$}, "$id: $d->{file} has a safe url");
 			like($d->{sha256} // '', qr/^[0-9a-f]{64}$/, "$id: $d->{file} has a pinned sha256");
+			like($d->{mirror} // '', qr{^rsync://files\.vpn\.isaserver\.net/repository/prereq/[A-Za-z0-9._+~/-]+$}, "$id: $d->{file} has a files server mirror");
 		}
 		ok($p->{check}{type} eq 'dpkg' && length $p->{check}{package}, "$id: deb entry can be checked with dpkg");
 	}

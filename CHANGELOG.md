@@ -4,7 +4,7 @@ Each fixed issue gets an entry under the version that shipped it: a one-line tit
 
 ## Unreleased (2026-12-07)
 
-- **Game hosts did not get the libraries and runtimes games need:** `install_agent_prereqs.sh` only printed which entries of `game-prereqs.json` were missing, so Java, xvfb, 32-bit libcurl-gnutls and libc++ were absent on every host, and Ubuntu 24.04 no longer carries `libncurses5` (Battlefield 1942) at all. The installer now runs `check_game_prereqs.pl --install`; a new `deb` method downloads pinned, sha256-checked packages for what the OS dropped, and `libstdc++5` (Call of Duty) is added. Existing hosts: `sudo perl check_game_prereqs.pl --install`. New test: `tests/game_prereqs_test.pl`.
+- **Game hosts did not get the libraries and runtimes games need:** `install_agent_prereqs.sh` only printed which entries of `game-prereqs.json` were missing, so Java, xvfb, 32-bit libcurl-gnutls and libc++ were absent on every host, and Ubuntu 24.04 no longer carries `libncurses5` (Battlefield 1942) at all. The installer now runs `check_game_prereqs.pl --install`; a new `deb` method fetches pinned, sha256-checked packages for what the OS dropped (from the files server's `prereq/linux/` folder first, the Ubuntu archive as fallback), and `libstdc++5` (Call of Duty) is added. Existing hosts: `sudo perl check_game_prereqs.pl --install`. New test: `tests/game_prereqs_test.pl`.
 
 ## 1.14.0 (2026-12-05)
 
