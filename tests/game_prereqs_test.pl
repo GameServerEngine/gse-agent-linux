@@ -4,6 +4,7 @@
 use strict;
 use warnings;
 use JSON::PP;
+use Digest::SHA;
 use Test::More;
 use File::Basename qw(dirname);
 use Cwd qw(abs_path);
@@ -37,7 +38,9 @@ for my $p (@{ $data->{prereqs} }) {
 			like($d->{file} // '', qr/^[A-Za-z0-9._+~-]+\.deb$/, "$id: $d->{file} is a plain file name");
 			like($d->{url} // '', qr{^https?://[A-Za-z0-9._~:/%+-]+$}, "$id: $d->{file} has a safe url");
 			like($d->{sha256} // '', qr/^[0-9a-f]{64}$/, "$id: $d->{file} has a pinned sha256");
-			like($d->{mirror} // '', qr{^rsync://files\.vpn\.isaserver\.net/repository/prereq/[A-Za-z0-9._+~/-]+$}, "$id: $d->{file} has a files server mirror");
+			my $shipped = "$dir/prereq/linux/$d->{file}";
+			ok(-s $shipped, "$id: $d->{file} is shipped in prereq/linux");
+			if (-s $shipped) { open(my $sh, '<:raw', $shipped); is(Digest::SHA->new(256)->addfile($sh)->hexdigest, $d->{sha256}, "$id: the shipped $d->{file} matches its pinned sha256"); close $sh }
 		}
 		ok($p->{check}{type} eq 'dpkg' && length $p->{check}{package}, "$id: deb entry can be checked with dpkg");
 	}

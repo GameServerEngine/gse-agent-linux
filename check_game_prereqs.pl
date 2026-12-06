@@ -74,7 +74,7 @@ sub evaluate {
 	return @rows;
 }
 
-# Installs the files of one 'deb' prerequisite: every file is fetched (files server prereq folder, then the public url), checked against its pinned sha256, and only then
+# Installs the files of one 'deb' prerequisite: every file comes from the agent's own prereq/linux folder (or its public url), checked against its pinned sha256, and only then
 # handed to apt-get (which pulls in dependencies). Nothing is installed when any file fails its check.
 sub install_debs {
 	my $p = shift;
@@ -83,6 +83,7 @@ sub install_debs {
 	if (!@debs) { print STDERR "$p->{id}: no 'debs' listed.\n"; return 0 }
 	require Digest::SHA;
 	require File::Temp;
+	require File::Copy;
 	my $dir = File::Temp::tempdir('gse-prereq-XXXXXX', DIR => '/tmp', CLEANUP => 1);
 	chmod 0755, $dir;
 	my @files;
@@ -94,19 +95,17 @@ sub install_debs {
 			return 0;
 		}
 		my $path = "$dir/$name";
-		# The files server's prereq folder first; the public archive only when it cannot supply the file.
-		my $mirror = defined $d->{mirror} ? $d->{mirror} : '';
-		if (length $mirror && $mirror !~ m{^rsync://files\.vpn\.isaserver\.net/repository/prereq/[A-Za-z0-9._+~/-]+$}) { print STDERR "$p->{id}: invalid mirror '$mirror'.\n"; return 0 }
-		my $have = length $mirror && system('rsync', '-q', '--no-motd', '--timeout=60', $mirror, $path) == 0 && -s $path;
-		if (!$have) {
-			print STDERR "$p->{id}: $name is not on the files server, downloading it from $url.\n" if length $mirror;
+		# The copy shipped with the agent (prereq/linux next to this script) first; the public url only when it is not there.
+		my $shipped = dirname(abs_path($0)) . "/prereq/linux/$name";
+		if (-s $shipped) { File::Copy::copy($shipped, $path) or do { print STDERR "$p->{id}: cannot copy $shipped: $!\n"; return 0 } }
+		else {
+			print STDERR "$p->{id}: $name is not shipped with this agent, downloading it from $url.\n";
 			if (system('curl', '-fsSL', '--retry', '3', '--connect-timeout', '20', '-o', $path, $url) != 0) { print STDERR "$p->{id}: could not download $url.\n"; return 0 }
 		}
 		open(my $fh, '<:raw', $path) or do { print STDERR "$p->{id}: cannot read $path: $!\n"; return 0 };
 		my $got = Digest::SHA->new(256)->addfile($fh)->hexdigest;
 		close $fh;
 		if ($got ne $sha) { print STDERR "$p->{id}: $name does not match its pinned sha256 (got $got). Nothing was installed.\n"; return 0 }
-		chmod 0644, $path;
 		push @files, $path;
 	}
 	local $ENV{DEBIAN_FRONTEND} = 'noninteractive';

@@ -287,7 +287,7 @@ remove_managed_agent_files() {
 	local install_dir="$1"
 	local managed_dirs=(
 		ArmaBE Crypt EHCP File Frontier IspConfig KKrcon Minecraft Time
-		db docs documentation includes php-query systemd
+		db docs documentation includes php-query prereq systemd
 	)
 	# db/ and resource_usage_test.pl belonged to the old resource stats database (removed 2026-11-29);
 	# they stay in these lists so an upgrade deletes the old copies.
