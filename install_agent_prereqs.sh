@@ -125,10 +125,11 @@ Notes:
 - needrestart messages about services or VM guests are normal package-manager output after dependency installation.
 EOF
 
-# Report which game prerequisites from game-prereqs.json are present on this host (and whether this OS version was ever tested).
-# To install what is missing: sudo perl check_game_prereqs.pl --install
+# Install every game prerequisite from game-prereqs.json that is missing on this host (32-bit and legacy libraries, Java,
+# libc++, xvfb, ...), then report the result. Every host must be able to run any game, whether or not one is installed yet.
+# Re-run it any time on an existing host: sudo perl check_game_prereqs.pl --install
 if [ -f "$(dirname "$0")/check_game_prereqs.pl" ]; then
 	echo
-	echo "Game prerequisite check (game-prereqs.json):"
-	perl "$(dirname "$0")/check_game_prereqs.pl" || true
+	echo "Installing the game prerequisites (game-prereqs.json)."
+	perl "$(dirname "$0")/check_game_prereqs.pl" --install || echo "Some game prerequisites could not be installed; see the list below." >&2
 fi

@@ -2,6 +2,10 @@
 
 Each fixed issue gets an entry under the version that shipped it: a one-line title, then the cause and the fix in plain language, written so a customer can follow it.
 
+## Unreleased (2026-12-07)
+
+- **Game hosts did not get the libraries and runtimes games need:** `install_agent_prereqs.sh` only printed which entries of `game-prereqs.json` were missing, so Java, xvfb, 32-bit libcurl-gnutls and libc++ were absent on every host, and Ubuntu 24.04 no longer carries `libncurses5` (Battlefield 1942) at all. The installer now runs `check_game_prereqs.pl --install`; a new `deb` method downloads pinned, sha256-checked packages for what the OS dropped, and `libstdc++5` (Call of Duty) is added. Existing hosts: `sudo perl check_game_prereqs.pl --install`. New test: `tests/game_prereqs_test.pl`.
+
 ## 1.14.0 (2026-12-05)
 
 - **A failed start did not say why:** the reason was only "Failed to Start: max restarts reached". When the start script ends with an error code it is now "FAILED: launcher exit code N (...)" (5 access denied, 2 and 3 file not found, other codes the number). `GameManager.pm` is the same file in the Windows agent.

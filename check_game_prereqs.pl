@@ -4,7 +4,7 @@
 #   check_game_prereqs.pl --game csgo     only what that game needs
 #   check_game_prereqs.pl --json          machine-readable result (for the panel)
 #   sudo check_game_prereqs.pl --install  install what is missing (apt; adds i386 first when needed)
-# Exit code: 0 all required present, 2 something required is missing, 1 usage or manifest error.
+# Install methods: apt (packages), deb (pinned downloads for packages the OS release dropped). Exit code: 0 all required present, 2 something required is missing, 1 usage or manifest error.
 use strict;
 use warnings;
 use JSON::PP;
@@ -74,22 +74,60 @@ sub evaluate {
 	return @rows;
 }
 
+# Installs the files of one 'deb' prerequisite: every file is downloaded, checked against its pinned sha256, and only then
+# handed to apt-get (which pulls in dependencies). Nothing is installed when any file fails its check.
+sub install_debs {
+	my $p = shift;
+	my $i = $p->{install} || {};
+	my @debs = @{ $i->{debs} || [] };
+	if (!@debs) { print STDERR "$p->{id}: no 'debs' listed.\n"; return 0 }
+	require Digest::SHA;
+	require File::Temp;
+	my $dir = File::Temp::tempdir('gse-prereq-XXXXXX', DIR => '/tmp', CLEANUP => 1);
+	chmod 0755, $dir;
+	my @files;
+	for my $d (@debs) {
+		my ($name, $url, $sha) = map { defined $_ ? $_ : '' } @{$d}{qw(file url sha256)};
+		$sha = lc $sha;
+		if ($name !~ /^[A-Za-z0-9._+~-]+\.deb$/ || $url !~ m{^https?://[A-Za-z0-9._~:/%+-]+$} || $sha !~ /^[0-9a-f]{64}$/) {
+			print STDERR "$p->{id}: invalid deb entry '$name' (needs a plain file name, an http(s) url and a 64-digit sha256).\n";
+			return 0;
+		}
+		my $path = "$dir/$name";
+		if (system('curl', '-fsSL', '--retry', '3', '--connect-timeout', '20', '-o', $path, $url) != 0) { print STDERR "$p->{id}: could not download $url.\n"; return 0 }
+		open(my $fh, '<:raw', $path) or do { print STDERR "$p->{id}: cannot read $path: $!\n"; return 0 };
+		my $got = Digest::SHA->new(256)->addfile($fh)->hexdigest;
+		close $fh;
+		if ($got ne $sha) { print STDERR "$p->{id}: $name does not match its pinned sha256 (got $got). Nothing was installed.\n"; return 0 }
+		chmod 0644, $path;
+		push @files, $path;
+	}
+	local $ENV{DEBIAN_FRONTEND} = 'noninteractive';
+	if (system('apt-get', 'install', '-y', @files) != 0) { print STDERR "$p->{id}: apt-get could not install @files.\n"; return 0 }
+	return 1;
+}
+
 my @rows = evaluate();
 if ($install) {
 	if ($> != 0) { print STDERR "--install needs root (run with sudo).\n"; exit 1 }
-	my (%pkgs, $need_arch);
+	my (%pkgs, @debs, $need_arch);
 	for my $p (@{ $data->{prereqs} }) {
 		next unless applies($p);
 		my ($st) = check_one($p);
 		next if $st ne 'missing';
 		my $i = $p->{install} || {};
-		if (($i->{method} || '') eq 'apt') {
+		my $m = $i->{method} || '';
+		if ($m eq 'apt') {
 			$need_arch = 1 if $i->{needs_arch} || ($p->{check}{type} || '') eq 'foreign_arch';
 			$pkgs{$_} = 1 for @{ $i->{packages} || [] };
+		} elsif ($m eq 'deb') {
+			$need_arch = 1 if $i->{needs_arch};
+			push @debs, $p;
 		}
 	}
 	if ($need_arch && !has_arch('i386')) { system('dpkg --add-architecture i386') == 0 or print STDERR "Could not add i386.\n"; system('apt-get update') }
 	if (%pkgs) { for my $pkg (sort keys %pkgs) { system('apt-get', 'install', '-y', $pkg) == 0 or print STDERR "Could not install $pkg.\n" } }
+	install_debs($_) for @debs;
 	@rows = evaluate();
 }
 
