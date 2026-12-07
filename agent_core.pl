@@ -681,6 +681,33 @@ if(-e Path::Class::File->new(FD_DIR, 'Settings.pm'))
 		return rename("$path.tmp", $path) ? 1 : 0;
 	}
 
+	# systemd stops every process in the agent's cgroup when the agent restarts, which would
+	# kill a running backup. The supervisor therefore moves itself into its own transient
+	# scope (gse-restic-<job>.scope) before starting restic; restic inherits the scope. Without
+	# passwordless sudo or busctl the job simply stays in the agent's cgroup.
+	sub restic_job_leave_agent_cgroup
+	{
+		my ($job_id) = @_;
+		return 0 unless (-x '/usr/bin/sudo' && -x '/usr/bin/busctl');
+		my $pid = fork();
+		return 0 unless defined $pid;
+		if ($pid == 0)
+		{
+			open(STDIN,  '<', '/dev/null');
+			open(STDOUT, '>', '/dev/null');
+			open(STDERR, '>&', \*STDOUT);
+			exec { '/usr/bin/sudo' } 'sudo', '-n', '/usr/bin/busctl', 'call', 'org.freedesktop.systemd1',
+				'/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager', 'StartTransientUnit',
+				'ssa(sv)a(sa(sv))', "gse-restic-$job_id.scope", 'fail', 3,
+				'PIDs', 'au', 1, getppid(),
+				'CollectMode', 's', 'inactive-or-failed',
+				'Description', 's', "GSE restic job $job_id", 0
+				or POSIX::_exit(127);
+		}
+		waitpid($pid, 0);
+		return $? == 0 ? 1 : 0;
+	}
+
 	# Start time of a live process from /proc, or undef if it is gone or a zombie.
 	sub restic_pid_start_time
 	{
@@ -853,10 +880,15 @@ if(-e Path::Class::File->new(FD_DIR, 'Settings.pm'))
 			secure_path_without_decrypt('chattr-i', $home);
 			my @st = stat($home);
 			rename($home, $parked) or return "1;" . encode_list('error', "rename_failed: $!");
-			# The installer needs the game folder to exist: an empty one with the same owner and mode.
-			sudo_exec_without_decrypt(sprintf("install -d -o %d -g %d -m %04o -- '%s'", $st[4], $st[5], $st[2] & 07777, $home));
-			if (!-d $home)
+			# A fresh server folder, as on a new server: the management home and its gamefiles folder,
+			# with the old folder's owner and mode.
+			foreach my $dir ($home, "$home/gamefiles")
 			{
+				sudo_exec_without_decrypt(sprintf("install -d -o %d -g %d -m %04o -- '%s'", $st[4], $st[5], $st[2] & 07777, $dir));
+			}
+			if (!-d $home || !-d "$home/gamefiles")
+			{
+				home_switch_rm_rf($home) if -d $home;
 				rename($parked, $home);
 				return "1;" . encode_list('error', 'cannot_create_empty_folder');
 			}
@@ -924,6 +956,7 @@ if(-e Path::Class::File->new(FD_DIR, 'Settings.pm'))
 			# socket, run restic, record the result.
 			POSIX::setsid();
 			$SIG{CHLD} = 'DEFAULT';
+			restic_job_leave_agent_cgroup($job_id);
 			my $own_start = restic_pid_start_time($$);
 			restic_job_write_file("$dir/supervisor.pid", "$$ " . (defined $own_start ? $own_start : 'unknown') . "\n");
 			open(STDIN,  '<', '/dev/null');
