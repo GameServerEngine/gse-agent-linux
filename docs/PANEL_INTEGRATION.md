@@ -206,8 +206,20 @@ server in the homes index that has a status file, the same as the Windows agent:
   reused PID, a changed process tree or a counter that went backwards leaves that metric out (unknown).
   The panel (includes/resource_model.php) turns this into normalized demand using the host's calibration.
   Test: tests/status_main_thread_test.pl.
-- `disk` and `disk_at`: size of the server folder and when it was measured. It is measured in the
-  background at most once an hour (`du -sb`, result in `<home>/disk-usage`); empty until then.
+- `disk` and `disk_at`: size of the server folder and when it was measured. It is measured at most
+  once a day per server, one folder at a time on the machine, in a background child at idle CPU
+  (nice 19) and idle disk priority (ioprio class idle), and not started while the 1-minute load is
+  above the number of cores (cache in `resource-cache/<id>` of the agent folder); empty until then.
+
+The sample also carries the server baseline once it has been measured:
+
+    baseline={"measured_at":...,"cpu_model":"...","cores":8,"cpu_score":283222,"disk_write_mb_s":45.6,"fsync_ms_avg":27.45,"fsync_ms_p95":47.25,"volume":"/home/gameserver"}
+
+It is measured once a day at a quiet moment (1-minute load under a quarter of the cores; after 30
+hours under half) in a background child at idle CPU and disk priority: one thread hashing SHA-256
+for one second (`cpu_score`, KB per second), 8 MB written and fsynced on the game volume
+(`disk_write_mb_s`) and 32 fsynced 4 KB writes (`fsync_ms_avg`, `fsync_ms_p95`). The test file is
+removed afterwards. `error` is set when the volume could not be written.
 
 Docker containers that do not belong to a game server get their own lines, so workloads the panel
 does not manage (such as a test server started by hand) are measured too:

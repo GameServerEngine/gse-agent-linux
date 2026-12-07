@@ -4863,6 +4863,8 @@ sub status_sample
 	$out .= "mem_used=$mem_used\n";
 	$out .= "disk_total=$disk_total\n";
 	$out .= "disk_used=$disk_used\n";
+	my $baseline = status_baseline();
+	$out .= "baseline=$baseline\n" if $baseline ne '';
 	for my $i (1 .. scalar(@top_cpu)) { $out .= "proc_cpu.$i=$top_cpu[$i - 1]\n"; }
 	for my $i (1 .. scalar(@top_ram)) { $out .= "proc_ram.$i=$top_ram[$i - 1]\n"; }
 	$out .= "$_\n" foreach (@homes, @container_lines);
@@ -5091,6 +5093,37 @@ sub status_install_build
     return @builds == 1 ? $builds[0] : undef;
 }
 
+# How often a game folder's size is measured, and how often the server baseline runs.
+use constant STATUS_DISK_EVERY     => 86400;
+use constant STATUS_BASELINE_EVERY => 86400;
+
+# True when the machine is too busy for background disk work: the 1-minute load is above
+# the number of cores times $share.
+sub status_machine_busy
+{
+    my ($share) = @_;
+    my $cores = POSIX::sysconf(84) || 1;    # _SC_NPROCESSORS_ONLN
+    open(my $fh, '<', '/proc/loadavg') or return 1;
+    my $line = <$fh>;
+    close($fh);
+    return 1 unless defined $line && $line =~ /^(\S+)/;
+    return $1 > $cores * $share ? 1 : 0;
+}
+
+# In a forked child: lowest CPU priority (nice 19) and idle disk priority (ionice class 3,
+# only served when no other process wants the disk), so measuring never competes with a game.
+sub status_idle_priority
+{
+    POSIX::nice(19);
+    # ioprio_set(IOPRIO_WHO_PROCESS, 0, IOPRIO_CLASS_IDLE << 13); syscall 251 on x86_64, 30 on aarch64.
+    my %nr = (x86_64 => 251, aarch64 => 30);
+    my $arch = (POSIX::uname())[4];
+    syscall($nr{$arch}, 1, 0, 3 << 13) if exists $nr{$arch};
+}
+
+# Size of a game folder in bytes and when it was measured (epoch). Measured at most once a day
+# per game, one folder at a time for the whole machine, in a background child at idle
+# priority, and not started while the machine is busy. Returns the cached value meanwhile.
 sub status_home_disk
 {
     my ($home_dir, $id) = @_;
@@ -5104,8 +5137,10 @@ sub status_home_disk
         ($at, $bytes) = ($1, $2) if defined $line && $line =~ /^(\d+) (\d+)$/;
         close $fh;
     }
-    return ($bytes, $at) if $at ne '' && time() >= $at && time() - $at < 3600;
-    open(my $lock, '>>', "$cache.lock") or return ($bytes, $at);
+    return ($bytes, $at) if $at ne '' && time() >= $at && time() - $at < STATUS_DISK_EVERY;
+    return ($bytes, $at) if status_machine_busy(1);
+    # One measurement at a time on the whole machine: the child holds this lock until it ends.
+    open(my $lock, '>>', "$dir/disk.lock") or return ($bytes, $at);
     return ($bytes, $at) unless flock($lock, LOCK_EX | LOCK_NB);
     my $pid = fork();
     if (defined $pid && !$pid) {
@@ -5113,6 +5148,7 @@ sub status_home_disk
         open(STDOUT, '>', '/dev/null');
         open(STDERR, '>', '/dev/null');
         $SIG{CHLD} = 'DEFAULT';
+        status_idle_priority();
         if (open(my $du, '-|', 'du', '-s', '-B1', '--', $home_dir)) {
             my $line = <$du>;
             if (close($du) && defined $line && $line =~ /^(\d+)\s/) {
@@ -5125,7 +5161,90 @@ sub status_home_disk
         }
         POSIX::_exit(0);
     }
+    close($lock);    # the parent lets go; the child keeps its own copy of the lock
     return ($bytes, $at);
+}
+
+# The server baseline, measured once a day at a quiet moment in a background child at idle
+# priority: disk write speed and fsync latency on the game volume, a single-thread CPU score
+# and the CPU model. Returns the last result as JSON text ('' before the first one).
+sub status_baseline
+{
+    my $dir = AGENT_RUN_DIR . '/resource-cache';
+    return '' unless -d $dir || mkdir($dir, 0700) || -d $dir;
+    my $file = "$dir/baseline.json";
+    my $last = '';
+    if (open(my $fh, '<', $file)) { local $/; $last = <$fh> // ''; close($fh); chomp $last; }
+    my $age = -f $file ? time() - (stat($file))[9] : STATUS_BASELINE_EVERY;
+    # Quiet means load under a quarter of the cores; after 30 hours, under half is enough.
+    return $last if $age < STATUS_BASELINE_EVERY;
+    return $last if status_machine_busy($age < STATUS_BASELINE_EVERY + 6 * 3600 ? 0.25 : 0.5);
+    open(my $lock, '>>', "$dir/baseline.lock") or return $last;
+    return $last unless flock($lock, LOCK_EX | LOCK_NB);
+    my $pid = fork();
+    if (defined $pid && !$pid) {
+        open(STDIN, '<', '/dev/null');
+        open(STDOUT, '>', '/dev/null');
+        open(STDERR, '>', '/dev/null');
+        $SIG{CHLD} = 'DEFAULT';
+        status_idle_priority();
+        my $result = status_measure_baseline(RESTIC_HOME_ROOT);
+        if ($result && open(my $fh, '>', "$file.tmp")) {
+            print $fh encode_json($result) . "\n";
+            rename("$file.tmp", $file) if close($fh);
+        }
+        POSIX::_exit(0);
+    }
+    close($lock);
+    return $last;
+}
+
+# The measurements themselves (also called by the tests). Writes and removes one 8 MB file.
+sub status_measure_baseline
+{
+    my ($volume) = @_;
+    require Time::HiRes;
+    require Digest::SHA;
+    my %r = (measured_at => time(), volume => $volume);
+    if (open(my $fh, '<', '/proc/cpuinfo')) {
+        while (my $line = <$fh>) { if ($line =~ /^model name\s*:\s*(.+?)\s*$/) { $r{cpu_model} = $1; last; } }
+        close($fh);
+    }
+    $r{cores} = POSIX::sysconf(84) || undef;
+    # CPU: SHA-256 rounds over 64 KB in one second on one thread.
+    my $block = 'x' x 65536;
+    my ($n, $t0) = (0, Time::HiRes::time());
+    while (Time::HiRes::time() - $t0 < 1) { Digest::SHA::sha256($block) for 1 .. 16; $n += 16; }
+    $r{cpu_score} = int($n * 64 / (Time::HiRes::time() - $t0));    # KB hashed per second
+    # Disk: 8 MB written and fsynced, then 32 fsynced 4 KB writes for the latency.
+    my $path = "$volume/.gse-baseline.$$";
+    if (sysopen(my $fh, $path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600)) {
+        my $mb = 'b' x 1048576;
+        my $t = Time::HiRes::time();
+        my $ok = 1;
+        for (1 .. 8) { $ok = 0 unless syswrite($fh, $mb) == 1048576; }
+        $ok = 0 unless $fh->flush && IO::Handle::sync($fh);
+        my $dt = Time::HiRes::time() - $t;
+        $r{disk_write_mb_s} = sprintf('%.1f', 8 / $dt) + 0 if $ok && $dt > 0;
+        my @lat;
+        my $small = 'c' x 4096;
+        for (1 .. 32) {
+            $t = Time::HiRes::time();
+            last unless syswrite($fh, $small) == 4096 && IO::Handle::sync($fh);
+            push @lat, Time::HiRes::time() - $t;
+        }
+        if (@lat) {
+            @lat = sort { $a <=> $b } @lat;
+            my $sum = 0; $sum += $_ for @lat;
+            $r{fsync_ms_avg} = sprintf('%.2f', 1000 * $sum / @lat) + 0;
+            $r{fsync_ms_p95} = sprintf('%.2f', 1000 * $lat[int(0.95 * $#lat)]) + 0;
+        }
+        close($fh);
+        unlink($path);
+    } else {
+        $r{error} = "cannot write to $volume";
+    }
+    return \%r;
 }
 
 # CPU and RAM of every running Docker container, found from each process's cgroup
