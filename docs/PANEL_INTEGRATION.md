@@ -207,7 +207,8 @@ server in the homes index that has a status file, the same as the Windows agent:
   The panel (includes/resource_model.php) turns this into normalized demand using the host's calibration.
   Test: tests/status_main_thread_test.pl.
 - `disk` and `disk_at`: size of the server folder and when it was measured. It is measured at most
-  once a day per server, one folder at a time on the machine, in a background child at idle CPU
+  once a day per server and again after an install or update (a newer installation record or
+  SteamCMD app manifest), one folder at a time on the machine, in a background child at idle CPU
   (nice 19) and idle disk priority (ioprio class idle), and not started while the 1-minute load is
   above the number of cores (cache in `resource-cache/<id>` of the agent folder); empty until then.
 

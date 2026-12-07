@@ -5121,8 +5121,23 @@ sub status_idle_priority
     syscall($nr{$arch}, 1, 0, 3 << 13) if exists $nr{$arch};
 }
 
+# When a game was last installed or updated (epoch, 0 when unknown): the newest installation
+# record of the agent (rsync and other installs) or SteamCMD app manifest, which SteamCMD
+# rewrites on every update. A few stat calls, no folder walk.
+sub status_home_installed_at
+{
+    my ($home_dir, $id) = @_;
+    my $newest = 0;
+    foreach my $file (bsd_glob(AGENT_RUN_DIR . "/installations/home_$id/*/status.json", GLOB_NOSORT),
+        bsd_glob("$home_dir/gamefiles/steamapps/appmanifest_*.acf", GLOB_NOSORT)) {
+        my $mtime = (stat($file))[9] || 0;
+        $newest = $mtime if $mtime > $newest;
+    }
+    return $newest;
+}
+
 # Size of a game folder in bytes and when it was measured (epoch). Measured at most once a day
-# per game, one folder at a time for the whole machine, in a background child at idle
+# per game and again after an install or update, one folder at a time for the whole machine, in a background child at idle
 # priority, and not started while the machine is busy. Returns the cached value meanwhile.
 sub status_home_disk
 {
@@ -5137,7 +5152,9 @@ sub status_home_disk
         ($at, $bytes) = ($1, $2) if defined $line && $line =~ /^(\d+) (\d+)$/;
         close $fh;
     }
-    return ($bytes, $at) if $at ne '' && time() >= $at && time() - $at < STATUS_DISK_EVERY;
+    # Fresh unless a day has passed or the game was installed or updated since (its size changes then).
+    return ($bytes, $at) if $at ne '' && time() >= $at && time() - $at < STATUS_DISK_EVERY
+        && status_home_installed_at($home_dir, $id) <= $at;
     return ($bytes, $at) if status_machine_busy(1);
     # One measurement at a time on the whole machine: the child holds this lock until it ends.
     open(my $lock, '>>', "$dir/disk.lock") or return ($bytes, $at);

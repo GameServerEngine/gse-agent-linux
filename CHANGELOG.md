@@ -4,7 +4,7 @@ Each fixed issue gets an entry under the version that shipped it: a one-line tit
 
 ## Unreleased (2026-12-07)
 
-- **The folder-size check could stutter a game:** `status_sample` measured each game folder with `du` every hour at normal disk priority (17 GB for a 7 Days to Die server). It now runs at most once a day per server, one folder at a time, at idle CPU and disk priority, and not while the machine is busy.
+- **The folder-size check could stutter a game:** `status_sample` measured each game folder with `du` every hour at normal disk priority (17 GB for a 7 Days to Die server). It now runs once a day per server and after an install or update, one folder at a time, at idle CPU and disk priority, and not while the machine is busy.
 - **Server baseline:** once a day at a quiet moment `status_sample` also measures disk write speed, fsync latency and a single-thread CPU score, with the CPU model, and returns them as `baseline=` (see docs/PANEL_INTEGRATION.md). New test: `tests/status_baseline_test.pl`.
 - **Game hosts did not get the libraries and runtimes games need:** `install_agent_prereqs.sh` only printed which entries of `game-prereqs.json` were missing, so Java, xvfb, 32-bit libcurl-gnutls and libc++ were absent on every host, and Ubuntu 24.04 no longer carries `libncurses5` (Battlefield 1942) at all. The installer now runs `check_game_prereqs.pl --install`; a new `deb` method fetches pinned, sha256-checked packages for what the OS dropped (shipped in this repository's `prereq/linux/` folder, the Ubuntu archive as fallback), and `libstdc++5` (Call of Duty) is added. Existing hosts: `sudo perl check_game_prereqs.pl --install`. New test: `tests/game_prereqs_test.pl`.
 

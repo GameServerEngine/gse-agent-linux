@@ -9,6 +9,7 @@ use Fcntl qw(:flock O_WRONLY O_CREAT O_EXCL O_NOFOLLOW);
 use IO::Handle;
 use JSON::PP qw(encode_json decode_json);
 use File::Temp qw(tempdir);
+use File::Glob qw(bsd_glob GLOB_NOSORT);
 
 my $run = tempdir(CLEANUP => 1);
 my $vol = tempdir(CLEANUP => 1);
@@ -16,7 +17,7 @@ eval "use constant AGENT_RUN_DIR => '$run'; use constant RESTIC_HOME_ROOT => '$v
 my $src = do { local $/; open(my $fh, '<', "$FindBin::Bin/../agent_core.pl") or die $!; <$fh> };
 $src =~ /^(use constant STATUS_DISK_EVERY.*?\nuse constant STATUS_BASELINE_EVERY[^\n]*\n)/ms or die 'constants';
 eval $1; die $@ if $@;
-foreach my $name (qw(status_machine_busy status_idle_priority status_home_disk status_baseline status_measure_baseline)) {
+foreach my $name (qw(status_home_installed_at status_machine_busy status_idle_priority status_home_disk status_baseline status_measure_baseline)) {
     $src =~ /^(sub $name\n\{.*?^\})/ms or die "sub $name not found";
     eval $1; die $@ if $@;
 }
@@ -41,6 +42,19 @@ open(my $c, '>', "$run/resource-cache/7"); print $c "$now 12345\n"; close $c;
 my ($bytes, $at) = status_home_disk($home, 7);
 check($bytes eq '12345' && $at == $now, 'fresh size comes from the cache');
 check(!-e "$run/resource-cache/disk.lock", 'no measurement started while the cache is fresh');
+
+# An install or update after the measurement makes the size stale.
+check(status_home_installed_at($home, 7) == 0, 'no install record: install time unknown');
+mkdir "$home/gamefiles"; mkdir "$home/gamefiles/steamapps";
+open(my $m, '>', "$home/gamefiles/steamapps/appmanifest_1.acf"); close $m;
+utime($now + 5, $now + 5, "$home/gamefiles/steamapps/appmanifest_1.acf");
+check(status_home_installed_at($home, 7) == $now + 5, 'SteamCMD manifest gives the update time');
+mkdir "$run/installations"; mkdir "$run/installations/home_7"; mkdir "$run/installations/home_7/a";
+open($m, '>', "$run/installations/home_7/a/status.json"); close $m;
+utime($now + 9, $now + 9, "$run/installations/home_7/a/status.json");
+check(status_home_installed_at($home, 7) == $now + 9, 'installation record gives the install time');
+
+unlink "$home/gamefiles/steamapps/appmanifest_1.acf", "$run/installations/home_7/a/status.json";
 
 # A stale cache starts one background measurement (unless the machine is busy).
 utime(0, 0, "$run/resource-cache/7");
