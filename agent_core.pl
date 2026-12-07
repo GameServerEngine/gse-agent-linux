@@ -648,7 +648,8 @@ if(-e Path::Class::File->new(FD_DIR, 'Settings.pm'))
 	# Its state stays in the job directory until the panel reads it. A job whose
 	# supervisor is gone and that has no recorded result is reported as 'lost'.
 	# ---------------------------------------------------------------------------
-	use constant RESTIC_JOB_ROOT    => ($ENV{RESTIC_JOB_ROOT} || '/var/lib/gse-agent/restic-jobs');
+	# Inside the agent folder, which the agent user owns (it cannot create folders under /var/lib).
+	use constant RESTIC_JOB_ROOT    => ($ENV{RESTIC_JOB_ROOT} || AGENT_RUN_DIR . '/restic-jobs');
 	use constant RESTIC_OUTPUT_TAIL => 65536;
 	# Game server folders live under this root: <root>/<digits>. Set GAME_HOME_ROOT for another layout.
 	use constant RESTIC_HOME_ROOT   => ($ENV{GAME_HOME_ROOT} || '/home/gameserver');
@@ -850,7 +851,15 @@ if(-e Path::Class::File->new(FD_DIR, 'Settings.pm'))
 			return "1;" . encode_list('error', 'already_parked') if -e $parked;
 			return "1;" . encode_list('error', 'no_game_folder') unless -d $home;
 			secure_path_without_decrypt('chattr-i', $home);
+			my @st = stat($home);
 			rename($home, $parked) or return "1;" . encode_list('error', "rename_failed: $!");
+			# The installer needs the game folder to exist: an empty one with the same owner and mode.
+			sudo_exec_without_decrypt(sprintf("install -d -o %d -g %d -m %04o -- '%s'", $st[4], $st[5], $st[2] & 07777, $home));
+			if (!-d $home)
+			{
+				rename($parked, $home);
+				return "1;" . encode_list('error', 'cannot_create_empty_folder');
+			}
 			logger "Game switch: parked $home as $parked";
 			return "1;" . encode_list('ok');
 		}
@@ -933,7 +942,17 @@ if(-e Path::Class::File->new(FD_DIR, 'Settings.pm'))
 				$SIG{CHLD} = 'DEFAULT';
 				delete $ENV{$_} for grep { /^RESTIC_/ } keys %ENV;
 				$ENV{$_} = $env->{$_} for keys %$env;
-				exec { $bin } @$argv or POSIX::_exit(127);
+				# Game folders belong to per-server users (gamehome<id>), so restic runs as root when
+				# the agent user may use sudo without a password: it can then read every file and a
+				# restore puts back each file's owner. The repository settings pass in the environment.
+				my @argv = @$argv;
+				shift @argv;
+				if (-x '/usr/bin/sudo' && system('/usr/bin/sudo -n true >/dev/null 2>&1') == 0)
+				{
+					exec { '/usr/bin/sudo' } 'sudo', '-n', '--preserve-env=RESTIC_REPOSITORY,RESTIC_PASSWORD', '--', $bin, @argv
+						or POSIX::_exit(127);
+				}
+				exec { $bin } 'restic', @argv or POSIX::_exit(127);
 			}
 
 			waitpid($worker, 0);
@@ -2274,7 +2293,8 @@ sub is_screen_running_without_decrypt
 
 	my $as_user = find_user_by_screen_id($screen_id);
 
-	my $ret = sudo_exec_without_decrypt('screen -list | grep '.$screen_id, $as_user);
+	# A screen whose server was stopped can leave a dead socket behind; it does not count.
+	my $ret = sudo_exec_without_decrypt('screen -wipe >/dev/null 2>&1; screen -list | grep '.$screen_id.' | grep -v "(Dead"', $as_user);
 
 	my ($retval, $enc_out) = split(/;/, $ret, 2);
 
