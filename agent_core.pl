@@ -726,7 +726,15 @@ if(-e Path::Class::File->new(FD_DIR, 'Settings.pm'))
 		{
 			return 0 if (!defined($arg) || ref($arg) || $arg =~ /\x00/);
 		}
-		my ($sub, @args) = @$argv[1 .. $#$argv];
+		# Optional upload cap: restic --limit-upload <KiB/s> backup ... (flag must come before the subcommand).
+		my @list = @$argv;
+		if (@list >= 3 && $list[1] eq '--limit-upload')
+		{
+			return 0 unless ($list[2] =~ /^[0-9]{1,5}\z/ && $list[2] >= 256 && $list[2] <= 8192);
+			splice(@list, 1, 2);
+		}
+		return 0 unless (@list >= 2);
+		my ($sub, @args) = @list[1 .. $#list];
 
 		if ($sub eq 'init')
 		{
@@ -743,21 +751,21 @@ if(-e Path::Class::File->new(FD_DIR, 'Settings.pm'))
 			return (@args == 8
 				&& restic_arg_home_path_ok($args[0])
 				&& $args[1] eq '--exclude' && $args[2] eq $args[0] . '/restic-restore'
-				&& $args[3] eq '--tag' && ($args[4] eq 'baseline' || $args[4] eq 'customer')
+				&& $args[3] eq '--tag' && ($args[4] eq 'baseline' || $args[4] eq 'customer' || $args[4] eq 'switch')
 				&& $args[5] eq '--tag' && $args[6] =~ /^home-[0-9]{1,10}\z/
 				&& $args[7] eq '--json') ? 1 : 0;
 		}
 		if ($sub eq 'restore')
 		{
-			# restore <snapshot> [--include <game folder path>] --target <game folder path>
-			return 0 unless (@args >= 3 && $args[0] =~ /^[a-f0-9]{8,64}\z/);
-			my @rest = @args[1 .. $#args];
-			if (@rest && $rest[0] eq '--include')
+			# In place: restore <snapshot>:<game folder> --target <same game folder> --delete
+			# Puts the folder back exactly as it was in the snapshot (files added since are removed).
+			if (@args == 4 && $args[0] =~ /^([a-f0-9]{8,64}):(.+)\z/s)
 			{
-				return 0 unless (@rest >= 2 && restic_arg_home_path_ok($rest[1]));
-				splice(@rest, 0, 2);
+				my $src = $2;
+				return ($src eq $args[2] && $args[1] eq '--target' && $args[3] eq '--delete'
+					&& restic_arg_home_path_ok($args[2]) && $args[2] =~ m{/[0-9]{1,10}\z}) ? 1 : 0;
 			}
-			return (@rest == 2 && $rest[0] eq '--target' && restic_arg_home_path_ok($rest[1])) ? 1 : 0;
+			return 0;
 		}
 		if ($sub eq 'forget')
 		{
@@ -780,6 +788,87 @@ if(-e Path::Class::File->new(FD_DIR, 'Settings.pm'))
 			return 0 unless ($RESTIC_ENV_KEYS{$key} && defined($env->{$key}) && !ref($env->{$key}));
 		}
 		return (defined $env->{RESTIC_REPOSITORY} && defined $env->{RESTIC_PASSWORD}) ? 1 : 0;
+	}
+
+	# ---------------------------------------------------------------------------
+	# Game switch: the old game folder is moved aside while the new game installs,
+	# so the old files stay on disk until the new install has worked.
+	# home_switch_slot(action, home_id, check)
+	#   space   -> ok;<free KiB on the game disk>;<KiB used by the game folder>
+	#   park    -> moves <root>/<id> to <root>/switch-old-<id>
+	#   unpark  -> removes whatever is in <root>/<id> and moves the parked folder back
+	#   discard -> deletes the parked folder
+	#   status  -> ok;<game folder exists 0|1>;<parked folder exists 0|1>
+	# Returns "1;" + encode_list('ok', ...) or encode_list('error', reason).
+	# ---------------------------------------------------------------------------
+	sub home_switch_paths
+	{
+		my ($home_id) = @_;
+		return () unless (defined $home_id && $home_id =~ /^[1-9][0-9]{0,9}\z/);
+		my $root = RESTIC_HOME_ROOT;
+		return ("$root/$home_id", "$root/switch-old-$home_id");
+	}
+
+	sub home_switch_rm_rf
+	{
+		my ($path) = @_;
+		return 1 unless -e $path;
+		secure_path_without_decrypt('chattr-i', $path);
+		sudo_exec_without_decrypt("rm -rf -- '$path'");
+		return -e $path ? 0 : 1;
+	}
+
+	sub home_switch_slot
+	{
+		return "Bad Encryption Key" unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
+		my ($action, $home_id) = decrypt_params(@_);
+		my ($home, $parked) = home_switch_paths($home_id);
+		return "1;" . encode_list('error', 'bad_home_id') unless defined $home;
+		$action = '' unless defined $action;
+
+		if ($action eq 'status')
+		{
+			return "1;" . encode_list('ok', (-d $home ? 1 : 0), (-d $parked ? 1 : 0));
+		}
+		if ($action eq 'space')
+		{
+			my $root = RESTIC_HOME_ROOT;
+			my @df = `df -Pk -- '$root' 2>/dev/null`;
+			my $free = (@df >= 2 && $df[1] =~ /^\S+\s+\d+\s+\d+\s+(\d+)\s/) ? $1 : -1;
+			my $used = 0;
+			if (-d $home)
+			{
+				my $du = sudo_exec_without_decrypt("du -sk -- '$home'");
+				my ($ok, $enc) = split(/;/, $du, 2);
+				my @lines = ($ok eq '1') ? map { decode_base64($_) } grep { length } split(/\\n/, $enc) : ();
+				$used = ($lines[0] && $lines[0] =~ /^(\d+)/) ? $1 : -1;
+			}
+			return "1;" . encode_list('ok', $free, $used);
+		}
+		if ($action eq 'park')
+		{
+			return "1;" . encode_list('error', 'already_parked') if -e $parked;
+			return "1;" . encode_list('error', 'no_game_folder') unless -d $home;
+			secure_path_without_decrypt('chattr-i', $home);
+			rename($home, $parked) or return "1;" . encode_list('error', "rename_failed: $!");
+			logger "Game switch: parked $home as $parked";
+			return "1;" . encode_list('ok');
+		}
+		if ($action eq 'unpark')
+		{
+			return "1;" . encode_list('error', 'nothing_parked') unless -d $parked;
+			home_switch_rm_rf($home) or return "1;" . encode_list('error', 'cannot_clear_new_folder');
+			rename($parked, $home) or return "1;" . encode_list('error', "rename_failed: $!");
+			logger "Game switch: moved $parked back to $home";
+			return "1;" . encode_list('ok');
+		}
+		if ($action eq 'discard')
+		{
+			home_switch_rm_rf($parked) or return "1;" . encode_list('error', 'delete_failed');
+			logger "Game switch: deleted $parked";
+			return "1;" . encode_list('ok');
+		}
+		return "1;" . encode_list('error', 'bad_action');
 	}
 
 	# restic_job_start(job_id, argv_json, env_json, check)
@@ -1032,6 +1121,7 @@ my $d = Frontier::Daemon::GSP::Forking->new(
 				 remove_home					=> \&remove_home,
 				 restic_job_start				=> \&restic_job_start,
 				 restic_job_status				=> \&restic_job_status,
+				 home_switch_slot				=> \&home_switch_slot,
 				 start_rsync_install			=> \&start_rsync_install,
 				 start_rsync_install_v2			=> \&start_rsync_install_v2,
 				 installation_status			=> \&installation_status,
