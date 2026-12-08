@@ -298,6 +298,9 @@ sub write_server_script {
 	my $q = \&sh_quote;
 	print $fh "#!/bin/bash\n"
 		. "# Game server $h->{id}. The agent runs this in screen and starts it again while RUNNING is wanted.\n"
+		# The game starts through su, whose login session resets open files to 1024; games such as
+		# 7 Days to Die need far more. Raise it to 65536 (or the hard limit when that is lower).
+		. "ulimit -n 65536 2>/dev/null || ulimit -n \"\$(ulimit -Hn)\" 2>/dev/null\n"
 		. "echo \"\$(date '+%Y-%m-%d %H:%M:%S') start\" > " . $q->("$dir/last-start.txt") . "\n"
 		. "cd " . $q->($root) . " || exit 1\n"
 		. "GSE_LAUNCH_PREFIX=''\n"

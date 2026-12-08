@@ -95,6 +95,8 @@ sub game_pids { return grep { $_ } split /\n/, `pgrep -f "[f]akegame $port"`; }
 my $r = $gm->start(952, command => "\"$home/gamefiles/fakegame\" $port", workdir => "$home/gamefiles", port => $port);
 ok($r->{ok}, 'start launches the game in screen');
 ok(-x "$home/serverStart.sh" && -x "$home/startserver.sh" && -x "$home/stopserver.sh", 'serverStart.sh, startserver.sh and stopserver.sh written');
+{ open(my $sfh, '<', "$home/serverStart.sh"); local $/; my $script = <$sfh>; close $sfh;
+  ok($script =~ /^ulimit -n 65536 /m && index($script, 'ulimit -n') < index($script, '$GSE_LAUNCH_PREFIX'), 'serverStart.sh raises open files to 65536 before the game starts'); }
 ok(wait_state('RUNNING', 15), 'RUNNING once the game holds its port');
 my $pid = $gm->read_state(952)->{pid};
 ok($pid && (grep { $_ == $pid } game_pids()), 'the saved PID is the game itself, not screen or bash');
