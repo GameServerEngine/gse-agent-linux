@@ -138,7 +138,10 @@ elsif ($op eq 'restart-agent') {
 elsif ($op eq 'ftp') {
 	my $action = shift(@ARGV) // '';
 	my @uidgid = ('-u', $agent_uid, '-g', $agent_gid);
-	if ($action eq 'list' && !@ARGV) { run_or_fail('pure-pw', 'list'); }
+	if ($action eq 'list' && !@ARGV) {
+		exit 0 unless -e '/etc/pure-ftpd/pureftpd.passwd';    # no FTP account made yet
+		run_or_fail('pure-pw', 'list');
+	}
 	elsif ($action eq 'show' && @ARGV == 1) { run_or_fail('pure-pw', 'show', ftp_login($ARGV[0])); }
 	elsif ($action eq 'userdel' && @ARGV == 1) {
 		my $login = ftp_login($ARGV[0]);
