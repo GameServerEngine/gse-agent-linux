@@ -50,7 +50,6 @@ use Digest::SHA qw(hmac_sha256_hex);
 use Sys::Hostname qw(hostname);
 use GameManager;        # start, stop and monitor rules, shared with the Windows agent
 use GameManagerLinux;   # Linux process and port checks for GameManager
-use GSE::Container::Runtime; # opt-in Docker container boundary, shared with the Windows agent
 use GSE::FastDlSync ();  # FastDL staging folder and rsync push (same file as the Windows agent)
 use GSE::Diagnose ();      # read-only home check (same file as the Windows agent)
 use GSE::DiagnoseLinux (); # the Linux part of it
@@ -80,21 +79,6 @@ use constant AGENT_PROTOCOL_VERSION => 1;
 use constant STEAM_DL_LIMIT => $Cfg::Config{steam_dl_limit};
 use constant SCREEN_LOG_LOCAL  => $Cfg::Preferences{screen_log_local};
 use constant DELETE_LOGS_AFTER  => $Cfg::Preferences{delete_logs_after};
-use constant CONTAINER_RUNTIME_ENABLED =>
-  defined($Cfg::Preferences{container_runtime_enabled}) && $Cfg::Preferences{container_runtime_enabled} eq "1" ? 1 : 0;
-use constant CONTAINER_RUNTIME =>
-  defined($Cfg::Preferences{container_runtime}) && $Cfg::Preferences{container_runtime} ne "" ? $Cfg::Preferences{container_runtime} : "docker";
-use constant CONTAINER_RUNTIME_DOCKER_BINARY =>
-  defined($Cfg::Preferences{container_runtime_docker_binary}) && $Cfg::Preferences{container_runtime_docker_binary} ne "" ? $Cfg::Preferences{container_runtime_docker_binary} : "docker";
-use constant CONTAINER_DATA_ROOT =>
-  defined($Cfg::Preferences{container_data_root}) && $Cfg::Preferences{container_data_root} ne "" ? $Cfg::Preferences{container_data_root} : File::Spec->catdir(AGENT_RUN_DIR, "containers");
-# Images containers may use, as reference prefixes (e.g. "eclipse-temurin:21-jre"). Empty means none.
-use constant CONTAINER_ALLOWED_IMAGES =>
-  defined($Cfg::Preferences{container_allowed_images}) ? $Cfg::Preferences{container_allowed_images} : "";
-use constant CONTAINER_NETWORK =>
-  defined($Cfg::Preferences{container_network}) && $Cfg::Preferences{container_network} =~ /\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\z/ ? $Cfg::Preferences{container_network} : "gse-games";
-use constant CONTAINER_GAME_MOUNT => "/game";
-use constant CONTAINER_CONTROL_MOUNT => "/run/gse";
 use constant AGENT_PID_FILE =>
   Path::Class::File->new(AGENT_RUN_DIR, 'agent_core.pid');
 use constant AGENT_RSYNC_GENERIC_LOG =>
@@ -1073,17 +1057,6 @@ if(-e Path::Class::File->new(FD_DIR, 'Settings.pm'))
 	}
 
 
-if(CONTAINER_RUNTIME_ENABLED)
-{
-	my $recover_pid = fork();
-	if(defined($recover_pid) && $recover_pid == 0)
-	{
-		sleep 15;
-		eval { container_recover_without_decrypt(); };
-		logger "Container recovery failed: $@" if($@);
-		exit 0;
-	}
-}
 
 # Hands the Linux installation adapter what lives in this file: the run directory, the file-lock code and the ownership code.
 # set_path_ownership gets skipChattr = 1: only the files the XML lists are unlocked, never the whole home.
@@ -1116,19 +1089,6 @@ my $d = Frontier::Daemon::GSP::Forking->new(
 					 force_stop_server				=> \&force_stop_server,
 					 universal_start			  	=> \&universal_start,
 					 set_desired					=> \&set_desired,
-				 container_capabilities			=> \&container_capabilities,
-				 container_create				=> \&container_create,
-				 container_inspect				=> \&container_inspect,
-				 container_start				=> \&container_start,
-				 container_stop					=> \&container_stop,
-				 container_restart				=> \&container_restart,
-				 container_delete				=> \&container_delete,
-				 container_game_start			=> \&container_game_start,
-				 container_game_stop			=> \&container_game_stop,
-				 container_game_status			=> \&container_game_status,
-				 container_game_command			=> \&container_game_command,
-				 container_game_remove			=> \&container_game_remove,
-				 container_game_logs			=> \&container_game_logs,
 				 renice_process					=> \&renice_process,
 				 cpu_count						=> \&cpu_count,
 				 rfile_exists				 	=> \&rfile_exists,
@@ -1471,793 +1431,6 @@ sub decrypt_params
 		push(@params, $param);
 	}
 	return @params;
-}
-
-# Reports the explicit container boundary without changing legacy lifecycle routing.
-sub container_capabilities
-{
-	return container_bad_encryption_response_without_decrypt()
-		unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
-	return container_capabilities_without_decrypt();
-}
-
-# Handles explicit container create requests through the opt-in runtime boundary.
-sub container_create
-{
-	return container_lifecycle_rpc("create", @_);
-}
-
-# Handles explicit container inspect requests through the opt-in runtime boundary.
-sub container_inspect
-{
-	return container_lifecycle_rpc("inspect", @_);
-}
-
-# Handles explicit container start requests through the opt-in runtime boundary.
-sub container_start
-{
-	return container_lifecycle_rpc("start", @_);
-}
-
-# Handles explicit container stop requests through the opt-in runtime boundary.
-sub container_stop
-{
-	return container_lifecycle_rpc("stop", @_);
-}
-
-# Handles explicit container restart requests through the opt-in runtime boundary.
-sub container_restart
-{
-	return container_lifecycle_rpc("restart", @_);
-}
-
-# Handles explicit container delete requests through the opt-in runtime boundary.
-sub container_delete
-{
-	return container_lifecycle_rpc("delete", @_);
-}
-
-# Builds the capability document the Panel can read before enabling container mode.
-sub container_capabilities_without_decrypt
-{
-	return {
-		contract => GSE::Container::Models::CONTRACT_VERSION(),
-		success => JSON::PP::true(),
-		status => "ok",
-		message => "Container runtime boundary is installed. Legacy game-process RPCs remain unchanged.",
-		configuration => {
-			enabled => CONTAINER_RUNTIME_ENABLED ? JSON::PP::true() : JSON::PP::false(),
-			runtime => CONTAINER_RUNTIME,
-			docker_binary => CONTAINER_RUNTIME_DOCKER_BINARY,
-			data_root => CONTAINER_DATA_ROOT,
-			network => CONTAINER_NETWORK,
-			approved_images => [ grep { $_ ne "" } split(/[\s,]+/, CONTAINER_ALLOWED_IMAGES) ]
-		},
-		operations => [
-			"container_capabilities",
-			"container_create",
-			"container_inspect",
-			"container_start",
-			"container_stop",
-			"container_restart",
-			"container_delete",
-			"container_game_start",
-			"container_game_stop",
-			"container_game_status",
-			"container_game_command",
-			"container_game_remove",
-			"container_game_logs"
-		],
-		features => {
-			stable_names => JSON::PP::true(),
-			ownership_labels => JSON::PP::true(),
-			cpu_limits => JSON::PP::true(),
-			hard_memory_limits => JSON::PP::true(),
-			optional_burst_memory => JSON::PP::true(),
-			persistent_volume_mapping => JSON::PP::true(),
-			assigned_tcp_udp_port_publishing => JSON::PP::true(),
-			structured_results => JSON::PP::true(),
-			idempotent_lifecycle_where_observable => JSON::PP::true(),
-			logs => JSON::PP::true(),
-			console_exec => JSON::PP::false(),
-			console_input => JSON::PP::true(),
-			game_folder_bind_mount => JSON::PP::true(),
-			non_root_user => JSON::PP::true(),
-			dropped_capabilities => JSON::PP::true(),
-			pid_limits => JSON::PP::true(),
-			storage_quota => JSON::PP::false(),
-			scoped_files => JSON::PP::false(),
-			backup_restore_points => JSON::PP::false(),
-			health_monitoring => JSON::PP::true()
-		},
-		proof_gates => {
-			live_docker_poc => JSON::PP::false(),
-			steamcmd_outbound_networking => JSON::PP::false(),
-			resource_enforcement => JSON::PP::false(),
-			port_allocation_enforcement => JSON::PP::false(),
-			storage_quota_enforcement => JSON::PP::false()
-		},
-		compatibility => {
-			default_for_legacy_game_records => JSON::PP::false(),
-			legacy_lifecycle_rpcs_unchanged => JSON::PP::true(),
-			requires_explicit_panel_container_mode => JSON::PP::true()
-		}
-	};
-}
-
-# Runs one explicit container RPC after decrypting and validating the request envelope.
-sub container_lifecycle_rpc
-{
-	my ($operation, @encrypted_params) = @_;
-	return container_bad_encryption_response_without_decrypt()
-		unless(decrypt_param(pop(@encrypted_params)) eq "Encryption checking OK");
-	return container_failure_without_decrypt(
-		status => "unsupported",
-		code => "container_runtime_disabled",
-		category => "unsupported",
-		message => "Container runtime is disabled on this agent. Set container_runtime_enabled=1 only after the host passes the Docker proof-of-concept gates.",
-		retryable => 0
-	) unless(CONTAINER_RUNTIME_ENABLED);
-	return container_failure_without_decrypt(
-		status => "unsupported",
-		code => "unsupported_runtime",
-		category => "unsupported",
-		message => "Only the docker container runtime adapter is available in this migration slice.",
-		retryable => 0
-	) unless(CONTAINER_RUNTIME eq "docker");
-
-	my ($payload) = decrypt_params(@encrypted_params);
-	my ($request, $request_error) = container_decode_request_without_decrypt($payload);
-	return $request_error unless($request);
-	return container_failure_without_decrypt(
-		status => "validation_failed",
-		code => "invalid_contract",
-		category => "validation",
-		message => "Container request contract must be " . GSE::Container::Models::CONTRACT_VERSION() . ".",
-		retryable => 0
-	) unless(defined($request->{contract}) && $request->{contract} eq GSE::Container::Models::CONTRACT_VERSION());
-
-	my $runtime = container_runtime_adapter_without_decrypt();
-	my $result;
-	my $ok = eval {
-		if($operation eq "create")
-		{
-			$result = $runtime->create($request);
-		}
-		elsif($operation eq "inspect")
-		{
-			$result = $runtime->inspect($request);
-		}
-		elsif($operation eq "start")
-		{
-			$result = $runtime->start($request);
-		}
-		elsif($operation eq "stop")
-		{
-			$result = $runtime->stop($request);
-		}
-		elsif($operation eq "restart")
-		{
-			$result = $runtime->restart($request);
-		}
-		elsif($operation eq "delete")
-		{
-			$result = $runtime->delete($request);
-		}
-		else
-		{
-			$result = container_failure_without_decrypt(
-				status => "unsupported",
-				code => "unsupported_operation",
-				category => "unsupported",
-				message => "Unsupported container operation.",
-				retryable => 0
-			);
-		}
-		1;
-	};
-	return $result if($ok);
-	logger "Container $operation RPC failed unexpectedly: $@";
-	return container_failure_without_decrypt(
-		status => "failed",
-		code => "internal_error",
-		category => "internal",
-		message => "Container operation failed inside the agent boundary.",
-		retryable => 0
-	);
-}
-
-# Creates the currently supported Docker-backed container runtime adapter.
-sub container_runtime_adapter_without_decrypt
-{
-	return GSE::Container::DockerRuntime->new(
-		docker_binary => CONTAINER_RUNTIME_DOCKER_BINARY,
-		data_root => CONTAINER_DATA_ROOT
-	);
-}
-
-# Decodes the JSON request body carried by the encrypted XML-RPC compatibility wrapper.
-sub container_decode_request_without_decrypt
-{
-	my ($payload) = @_;
-	return (undef, container_failure_without_decrypt(
-		status => "validation_failed",
-		code => "invalid_contract",
-		category => "validation",
-		message => "Container request payload must be a JSON object.",
-		retryable => 0
-	)) unless(defined($payload) && $payload ne "");
-	my $request = eval { JSON::PP->new->decode($payload) };
-	return (undef, container_failure_without_decrypt(
-		status => "validation_failed",
-		code => "invalid_contract",
-		category => "validation",
-		message => "Container request payload is not valid JSON.",
-		retryable => 0
-	)) if($@ || ref($request) ne "HASH");
-	return ($request, undef);
-}
-
-# Builds a structured container failure for transport-level and integration errors.
-sub container_failure_without_decrypt
-{
-	my (%args) = @_;
-	return GSE::Container::Result->failure(%args);
-}
-
-# Returns the standard bad-encryption response for container RPCs.
-sub container_bad_encryption_response_without_decrypt
-{
-	return container_failure_without_decrypt(
-		status => "bad_encryption",
-		code => "bad_encryption",
-		category => "authorization",
-		message => "Bad Encryption Key",
-		retryable => 0
-	);
-}
-
-# ---- Docker game execution backend ----
-# A GSE game server that runs in a container keeps its normal management home and gamefiles
-# folder. The agent works out every host path itself from the home path the Panel already
-# sends for native starts; the Panel only chooses the image, limits and ports.
-#   gamefiles            -> /game      (read-write, the customer's files)
-#   containers/homes/<id> -> /run/gse  (read-only, launch.sh and console.in written by the agent)
-
-# Returns a JSON text reply for the game container RPCs.
-sub container_game_reply
-{
-	my ($result) = @_;
-	return JSON::PP->new->canonical->allow_blessed->convert_blessed->encode($result);
-}
-
-sub container_game_failure
-{
-	my (%args) = @_;
-	$args{status} ||= "failed";
-	$args{retryable} ||= 0;
-	return container_game_reply(container_failure_without_decrypt(%args));
-}
-
-# Common checks for every game container RPC: runtime enabled, Docker adapter, JSON request
-# with the v1 contract and a target whose home_id matches the one the call is about.
-sub container_game_request_without_decrypt
-{
-	my ($runtime_json, $home_id) = @_;
-	return (undef, container_game_failure(
-		status => "unsupported",
-		code => "container_runtime_disabled",
-		category => "unsupported",
-		message => "Container runtime is disabled on this agent."
-	)) unless(CONTAINER_RUNTIME_ENABLED);
-	return (undef, container_game_failure(
-		status => "unsupported",
-		code => "unsupported_runtime",
-		category => "unsupported",
-		message => "Only the docker container runtime is available."
-	)) unless(CONTAINER_RUNTIME eq "docker");
-	my ($request, $request_error) = container_decode_request_without_decrypt($runtime_json);
-	return (undef, container_game_reply($request_error)) unless($request);
-	return (undef, container_game_failure(
-		status => "validation_failed",
-		code => "invalid_contract",
-		category => "validation",
-		message => "Container request contract must be " . GSE::Container::Models::CONTRACT_VERSION() . "."
-	)) unless(defined($request->{contract}) && $request->{contract} eq GSE::Container::Models::CONTRACT_VERSION());
-	return (undef, container_game_failure(
-		status => "validation_failed",
-		code => "invalid_contract",
-		category => "validation",
-		message => "Container target does not belong to this home."
-	)) if(defined($home_id) && !(ref($request->{target}) eq "HASH" && defined($request->{target}{home_id}) && "$request->{target}{home_id}" eq "$home_id"));
-	return ($request, undef);
-}
-
-# The agent-owned folder mounted read-only at /run/gse for one home.
-sub container_control_dir_without_decrypt
-{
-	my ($home_id) = @_;
-	return File::Spec->catdir(CONTAINER_DATA_ROOT, "homes", "" . (0 + $home_id));
-}
-
-# Resolves and checks everything the container may touch for a home. Nothing here comes
-# from the Panel JSON: the home path is the same value native Start receives.
-sub container_game_context_without_decrypt
-{
-	my ($home_id, $home_path, $game_key, $prepare) = @_;
-	return (undef, "home_id must be numeric") unless(defined($home_id) && $home_id =~ /^\d+$/ && $home_id > 0);
-	$home_path =~ s{/+$}{} if(defined($home_path));
-	return (undef, "management home is missing") unless(defined($home_path) && $home_path ne "" && -d $home_path);
-	my ($root_ok, $game_root, $root_error) = resolve_game_root_without_decrypt($home_path, $game_key);
-	return (undef, $root_error) unless($root_ok);
-	return (undef, "gamefiles folder is missing") unless(-d $game_root);
-	return (undef, "gamefiles folder must not be a symlink") if(-l $game_root);
-
-	my ($owner, $group) = gm_home_owner($home_id, $prepare ? 1 : 0);
-	my @owner_pw = getpwnam($owner);
-	my $uid = @owner_pw ? $owner_pw[2] : undef;
-	my $gid = getgrnam($group);
-	return (undef, "server user $owner does not exist") unless(defined($uid));
-	return (undef, "server group $group does not exist") unless(defined($gid));
-	return (undef, "game servers must not run as root") if($uid == 0 || $gid == 0);
-	set_path_ownership($owner, $group, $home_path, 1) if($prepare);
-
-	my $game_root_real = Cwd::abs_path($game_root);
-	return (undef, "gamefiles folder cannot be resolved") unless(defined($game_root_real));
-	my $home_real = Cwd::abs_path($home_path);
-	return (undef, "gamefiles folder escapes the management home")
-		unless(defined($home_real) && index($game_root_real, "$home_real/") == 0);
-	my @st = lstat($game_root_real);
-	return (undef, "gamefiles folder is not owned by $owner") unless(@st && $st[4] == $uid);
-
-	my $control_dir = container_control_dir_without_decrypt($home_id);
-	if($prepare)
-	{
-		mkpath($control_dir) unless(-d $control_dir);
-		chmod(0750, $control_dir);
-		chmod(0750, File::Spec->catdir(CONTAINER_DATA_ROOT, "homes"));
-		chmod(0750, CONTAINER_DATA_ROOT);
-		chown(-1, $gid, $control_dir, File::Spec->catdir(CONTAINER_DATA_ROOT, "homes"), CONTAINER_DATA_ROOT);
-	}
-	return (undef, "container control folder is missing") unless(-d $control_dir);
-	my $control_real = Cwd::abs_path($control_dir);
-
-	my @allowed = grep { $_ ne "" } split(/[\s,]+/, CONTAINER_ALLOWED_IMAGES);
-	my %context = (
-		home_path => $home_path,
-		game_root => $game_root_real,
-		control_dir => $control_real,
-		owner => $owner,
-		group => $group,
-		forbidden_roots => [ AGENT_RUN_DIR ],
-		allowed_image_prefixes => \@allowed,
-		network => CONTAINER_NETWORK,
-		workdir => CONTAINER_GAME_MOUNT,
-		entrypoint => "/bin/sh",
-		command => [ CONTAINER_CONTROL_MOUNT . "/launch.sh" ],
-		environment => {
-			HOME => "/tmp",
-			TINI_KILL_PROCESS_GROUP => "1",
-			GSE_HOME_ID => "" . $home_id
-		},
-		mounts => [
-			{
-				name => "gamefiles",
-				host_path => $game_root_real,
-				container_path => CONTAINER_GAME_MOUNT,
-				mode => "rw"
-			},
-			{
-				name => "control",
-				host_path => $control_real,
-				container_path => CONTAINER_CONTROL_MOUNT,
-				mode => "ro",
-				allow_inside_agent => 1
-			}
-		],
-		run_as => { uid => $uid, gid => $gid }
-	);
-	return (\%context, "");
-}
-
-# Single-quotes a value for /bin/sh.
-sub container_sh_quote
-{
-	my ($value) = @_;
-	$value = "" unless(defined($value));
-	$value =~ s/'/'\\''/g;
-	return "'$value'";
-}
-
-# Writes launch.sh (run inside the container) and an empty console.in. The startup line,
-# environment and pre-start commands are the same ones native Start uses, with host paths
-# under gamefiles mapped to /game. They run inside the container, never on the host.
-sub container_write_launch_without_decrypt
-{
-	my ($context, $home_id, $game_key, $server_exe, $run_dir, $startup_cmd, $preStart, $envVars) = @_;
-	my $game_root = $context->{game_root};
-	my ($payload_ok, $binary_dir, $payload_error) = resolve_game_payload_path_without_decrypt($context->{home_path}, $game_key, $run_dir);
-	return (0, $payload_error) unless($payload_ok);
-	my $binary_real = Cwd::abs_path($binary_dir);
-	return (0, "server binary folder is missing") unless(defined($binary_real) && -d $binary_real);
-	return (0, "server binary folder is outside gamefiles")
-		unless($binary_real eq $game_root || index($binary_real, "$game_root/") == 0);
-	(my $relative = substr($binary_real, length($game_root))) =~ s{^/+}{};
-	my $workdir = CONTAINER_GAME_MOUNT . ($relative ne "" ? "/$relative" : "");
-
-	my $screen_id = create_screen_id(SCREEN_TYPE_HOME, $home_id);
-	my $map = sub {
-		my ($text) = @_;
-		$text = replace_Env_Vars($screen_id, $home_id, $game_root, $text, $game_key);
-		$text =~ s/\Q$game_root\E/@{[CONTAINER_GAME_MOUNT]}/g;
-		$text =~ s/\Q$context->{home_path}\/gamefiles\E/@{[CONTAINER_GAME_MOUNT]}/g;
-		return $text;
-	};
-	my $startup = $map->(defined($startup_cmd) ? $startup_cmd : "");
-	my $extension = lc(substr(defined($server_exe) ? $server_exe : "", -4));
-	return (0, "Windows executables cannot run in a Linux container") if($extension eq ".exe" || $extension eq ".bat");
-	return (0, "server executable name is invalid") unless(defined($server_exe) && $server_exe ne "" && $server_exe !~ m{(^|/)\.\.(/|$)} && $server_exe !~ /[\x00-\x1f]/);
-	my $command = $extension eq ".jar" ? $startup : container_sh_quote("$workdir/$server_exe") . " " . $startup;
-	return (0, "startup command is empty") if($command =~ /\A\s*\z/);
-
-	my @lines = (
-		"#!/bin/sh",
-		"# Written by the GSE agent at every start. Changes here are overwritten.",
-		"umask 0002",
-		"cd " . container_sh_quote($workdir) . " || { echo 'GSE: game folder missing' >&2; exit 1; }",
-	);
-	foreach my $line (split /[\r\n]+/, (defined $envVars ? $envVars : ""))
-	{
-		$line = $map->($line);
-		push @lines, $line if($line =~ /\S/);
-	}
-	foreach my $line (split /[\r\n]+/, (defined $preStart ? $preStart : ""))
-	{
-		$line = $map->($line);
-		push @lines, $line if($line =~ /\S/);
-	}
-	push @lines, (
-		"# Console input: the agent appends lines to /run/gse/console.in.",
-		"rm -f /tmp/gse-console; mkfifo /tmp/gse-console || exit 1",
-		"tail -n 0 -F " . CONTAINER_CONTROL_MOUNT . "/console.in > /tmp/gse-console 2>/dev/null &",
-		"GSE_TAIL=\$!",
-		"$command < /tmp/gse-console &",
-		"GSE_GAME=\$!",
-		"trap 'kill -TERM \"\$GSE_GAME\" 2>/dev/null' TERM INT",
-		"GSE_STATUS=0",
-		"while kill -0 \"\$GSE_GAME\" 2>/dev/null; do wait \"\$GSE_GAME\"; GSE_STATUS=\$?; done",
-		"kill \"\$GSE_TAIL\" 2>/dev/null",
-		"exit \$GSE_STATUS"
-	);
-	my $dir = $context->{control_dir};
-	my $tmp = "$dir/.launch.sh.$$";
-	unlink $tmp;
-	sysopen(my $fh, $tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0640) or return (0, "cannot write launch script: $!");
-	print $fh join("\n", @lines) . "\n";
-	close($fh);
-	chmod(0640, $tmp);
-	rename($tmp, "$dir/launch.sh") or return (0, "cannot install launch script: $!");
-	unlink "$dir/console.in";
-	sysopen(my $in, "$dir/console.in", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0640) or return (0, "cannot create console input: $!");
-	close($in);
-	chmod(0640, "$dir/console.in");
-	return (1, "");
-}
-
-# Small agent-owned state files in the control folder (not visible to the game).
-sub container_write_control_file_without_decrypt
-{
-	my ($home_id, $name, $value) = @_;
-	return 0 unless($name =~ /\A[a-z_]+\z/);
-	my $dir = container_control_dir_without_decrypt($home_id);
-	return 0 unless(-d $dir);
-	my $tmp = "$dir/.$name.$$";
-	unlink $tmp;
-	sysopen(my $fh, $tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0640) or return 0;
-	print $fh ((defined($value) ? $value : "") . "\n");
-	close($fh);
-	return rename($tmp, "$dir/$name") ? 1 : 0;
-}
-
-sub container_read_control_file_without_decrypt
-{
-	my ($home_id, $name) = @_;
-	my $path = container_control_dir_without_decrypt($home_id) . "/$name";
-	return "" if(-l $path || !-f $path);
-	open(my $fh, '<', $path) or return "";
-	my $value = <$fh>;
-	close($fh);
-	$value = "" unless(defined($value));
-	chomp $value;
-	return $value;
-}
-
-# After an agent or host restart, starts the containers whose server was running before
-# (desired RUNNING). Docker's on-failure policy only restarts crashes, never a reboot.
-sub container_recover_without_decrypt
-{
-	return unless(CONTAINER_RUNTIME_ENABLED && CONTAINER_RUNTIME eq "docker");
-	my $homes = File::Spec->catdir(CONTAINER_DATA_ROOT, "homes");
-	opendir(my $dh, $homes) or return;
-	my @ids = grep { /^\d+$/ } readdir($dh);
-	closedir($dh);
-	my $runner = GSE::Container::CommandRunner->new();
-	my $runtime = container_runtime_adapter_without_decrypt();
-	foreach my $home_id (@ids)
-	{
-		next unless(container_read_control_file_without_decrypt($home_id, "desired") eq "RUNNING");
-		my $list = $runner->run([CONTAINER_RUNTIME_DOCKER_BINARY, "ps", "-a", "--filter", "label=gse.managed=true",
-			"--filter", "label=gse.home_id=$home_id", "--filter", "status=exited", "--filter", "status=created",
-			"--format", "{{.Names}}"], 30);
-		next unless($list->{exit_code} == 0);
-		foreach my $name (grep { /\Agse-h\d+-a\d+\z/ } split(/\s+/, $list->{stdout}))
-		{
-			my $labels_run = $runner->run([CONTAINER_RUNTIME_DOCKER_BINARY, "container", "inspect", "--format", "{{json .Config.Labels}}", $name], 30);
-			my $labels = eval { JSON::PP->new->decode($labels_run->{stdout}) } || {};
-			my $target = { map { $_ => $labels->{"gse.$_"} } qw(server_id home_id allocation_id owner_user_id) };
-			my ($context) = container_game_context_without_decrypt($home_id,
-				container_read_control_file_without_decrypt($home_id, "home_path"),
-				container_read_control_file_without_decrypt($home_id, "game_key"), 0);
-			if(!$context)
-			{
-				logger "Container recovery for HOME ID:$home_id skipped: the server folder failed its checks.";
-				next;
-			}
-			my $started = $runtime->start({ contract => GSE::Container::Models::CONTRACT_VERSION(), target => $target }, $context);
-			logger "Container recovery for HOME ID:$home_id ($name): " . ($started->{success} ? "started" : ($started->{error}{message} || "failed"));
-		}
-	}
-}
-
-# True when a native (screen) copy of this home is running.
-sub container_native_running_without_decrypt
-{
-	my ($home_id) = @_;
-	return 1 if(is_screen_running_without_decrypt(SCREEN_TYPE_HOME, $home_id) == 1);
-	my @pids = get_home_pids($home_id);
-	return @pids ? 1 : 0;
-}
-
-# True when a GSE-managed container for this home is running (any allocation).
-sub container_running_for_home_without_decrypt
-{
-	my ($home_id) = @_;
-	return 0 unless(CONTAINER_RUNTIME_ENABLED && CONTAINER_RUNTIME eq "docker");
-	my $run = GSE::Container::CommandRunner->new()->run([CONTAINER_RUNTIME_DOCKER_BINARY, "ps", "-q",
-		"--filter", "label=gse.managed=true", "--filter", "label=gse.home_id=" . (0 + $home_id),
-		"--filter", "status=running"], 20);
-	return ($run->{exit_code} == 0 && $run->{stdout} =~ /\S/) ? 1 : 0;
-}
-
-# Start: same arguments as universal_start plus the runtime JSON. Creates (or safely recreates)
-# the container, writes launch.sh and starts it. Never falls back to a native start.
-sub container_game_start
-{
-	return container_game_reply(container_bad_encryption_response_without_decrypt())
-		unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
-	my ($home_id, $home_path, $server_exe, $run_dir, $startup_cmd, $server_port, $server_ip,
-		$cpu, $nice, $preStart, $envVars, $game_key, $console_log, $runtime_json) = decrypt_params(@_);
-	logger "Container start request received for HOME ID:$home_id.";
-	my ($request, $request_error) = container_game_request_without_decrypt($runtime_json, $home_id);
-	return $request_error unless($request);
-	return container_game_failure(
-		status => "conflict", code => "native_running", category => "conflict",
-		message => "This server is running natively; stop it before starting the container."
-	) if(container_native_running_without_decrypt($home_id));
-
-	my ($context, $context_error) = container_game_context_without_decrypt($home_id, $home_path, $game_key, 1);
-	return container_game_failure(
-		status => "validation_failed", code => "invalid_volume_path", category => "validation",
-		message => "Server folder failed the container safety checks: $context_error"
-	) unless($context);
-	return container_game_failure(
-		status => "unsupported", code => "no_approved_images", category => "unsupported",
-		message => "No container images are approved on this agent (container_allowed_images)."
-	) unless(@{$context->{allowed_image_prefixes}});
-
-	my ($launch_ok, $launch_error) = container_write_launch_without_decrypt($context, $home_id, $game_key,
-		$server_exe, $run_dir, $startup_cmd, $preStart, $envVars);
-	return container_game_failure(
-		status => "validation_failed", code => "invalid_launch", category => "validation",
-		message => "Cannot prepare the container start: $launch_error"
-	) unless($launch_ok);
-
-	# The native watchdog must never relaunch this home outside the container. It finds the
-	# home's folder through the home index, so record the home first (as native Start does).
-	gm_remember_home($home_id, $home_path);
-	gm()->set_desired($home_id, "STOPPED");
-	container_write_control_file_without_decrypt($home_id, "home_path", $home_path);
-	container_write_control_file_without_decrypt($home_id, "game_key", $game_key);
-
-	my $runtime = container_runtime_adapter_without_decrypt();
-	$request->{recreate_if_changed} = 1;
-	my $created = $runtime->create($request, $context);
-	# A running container with an older configuration keeps running; it is recreated on the
-	# next start after a stop.
-	return container_game_reply($created)
-		unless($created->{success} || (($created->{error}{code} || "") eq "config_changed" && $created->{state} eq "running"));
-	my $started = $runtime->start($request, $context);
-	if($started->{success})
-	{
-		container_write_control_file_without_decrypt($home_id, "desired", "RUNNING");
-		backup_home_log($home_id, Path::Class::File->new(SCREEN_LOGS_DIR, "screenlog." . create_screen_id(SCREEN_TYPE_HOME, $home_id)),
-			$context->{game_root} . "/" . (defined($console_log) ? $console_log : ""));
-		queue_agent_event("server_process_started", "info", {
-			home_id => $home_id,
-			game_home_path => $home_path,
-			game_root => $context->{game_root},
-			ip => $server_ip,
-			game_port => $server_port,
-			execution_backend => "docker",
-			container_name => $started->{target}{container_name},
-			actual_process_state => "starting",
-			actual_port_state => "pending_validation",
-			message => "Container started; waiting for the game port."
-		});
-		$started->{state} = "starting";
-		$started->{result}{created} = $created->{status};
-	}
-	return container_game_reply($started);
-}
-
-# Stop: sends the game's own stop command to the console, waits up to timeout_seconds for a
-# clean exit (world save), then lets Docker stop it (SIGTERM, then SIGKILL after 15 s).
-sub container_game_stop
-{
-	return container_game_reply(container_bad_encryption_response_without_decrypt())
-		unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
-	my ($home_id, $runtime_json) = decrypt_params(@_);
-	my ($request, $request_error) = container_game_request_without_decrypt($runtime_json, $home_id);
-	return $request_error unless($request);
-	container_write_control_file_without_decrypt($home_id, "desired", "STOPPED");
-	my $runtime = container_runtime_adapter_without_decrypt();
-	my $current = $runtime->inspect($request);
-	if(!$current->{success})
-	{
-		return container_game_reply(GSE::Container::Result->success(
-			status => "already_absent", state => "stopped", message => "No container exists for this server.",
-			target => $current->{target} || {}
-		)) if(($current->{error}{code} || "") eq "container_not_found");
-		return container_game_reply($current);
-	}
-	my $graceful = "skipped";
-	if($current->{state} eq "running" && defined($request->{stop_command}) && $request->{stop_command} =~ /\A[^\x00-\x1f\x7f]{1,256}\z/)
-	{
-		my $console = container_control_dir_without_decrypt($home_id) . "/console.in";
-		if(!-l $console && open(my $fh, '>>', $console))
-		{
-			print $fh $request->{stop_command} . "\n";
-			close($fh);
-			my $deadline = time() + GSE::Container::Models::_bounded_int($request->{timeout_seconds}, 60, 5, 300);
-			$graceful = "timeout";
-			while(time() < $deadline)
-			{
-				sleep 1;
-				my $now = $runtime->inspect($request);
-				if($now->{success} && $now->{state} ne "running")
-				{
-					$graceful = "clean";
-					last;
-				}
-			}
-		}
-	}
-	my $stopped = $runtime->stop({ %$request, timeout_seconds => 15 });
-	$stopped->{result}{graceful} = $graceful if($stopped->{success});
-	logger "Container stop for HOME ID:$home_id: " . ($stopped->{status} || "failed") . " (graceful: $graceful).";
-	return container_game_reply($stopped);
-}
-
-# Status: container state plus game readiness. Running is not online: the game port must
-# accept a connection on the container's own address (the host port always answers via Docker).
-sub container_game_status
-{
-	return container_game_reply(container_bad_encryption_response_without_decrypt())
-		unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
-	my ($home_id, $runtime_json) = decrypt_params(@_);
-	my ($request, $request_error) = container_game_request_without_decrypt($runtime_json, $home_id);
-	return $request_error unless($request);
-	my $runtime = container_runtime_adapter_without_decrypt();
-	my $current = $runtime->inspect($request);
-	if(!$current->{success})
-	{
-		my $code = $current->{error}{code} || "";
-		$current->{result}{game_state} = $code eq "container_not_found" ? "STOPPED"
-			: $code eq "runtime_unavailable" ? "RUNTIME_UNAVAILABLE" : "UNKNOWN";
-		return container_game_reply($current);
-	}
-	my $summary = $current->{result}{summary} || {};
-	my $game_state = "UNKNOWN";
-	if($current->{state} eq "running")
-	{
-		$game_state = "STARTING";
-		my $port = $request->{readiness_port};
-		if(defined($port) && $port =~ /^\d+$/)
-		{
-			my $ip_run = GSE::Container::CommandRunner->new()->run([CONTAINER_RUNTIME_DOCKER_BINARY, "container", "inspect", "--format",
-				"{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", $current->{target}{container_name}], 20);
-			my ($ip) = ($ip_run->{stdout} || "") =~ /(\d+\.\d+\.\d+\.\d+)/;
-			if($ip)
-			{
-				my $socket = IO::Socket::INET->new(PeerAddr => $ip, PeerPort => $port, Proto => "tcp", Timeout => 2);
-				if($socket)
-				{
-					$game_state = "ONLINE";
-					close($socket);
-				}
-			}
-		}
-		elsif(($request->{readiness} || "") eq "running")
-		{
-			$game_state = "ONLINE";
-		}
-		if($request->{include_stats})
-		{
-			my $stats = $runtime->stats($request);
-			$current->{result}{stats} = $stats->{result} if($stats->{success});
-		}
-	}
-	elsif($current->{state} eq "oom") { $game_state = "OOM"; }
-	elsif($current->{state} eq "created") { $game_state = "CREATED"; }
-	elsif($current->{state} eq "restarting") { $game_state = "STARTING"; }
-	elsif($current->{state} eq "stopped")
-	{
-		$game_state = (defined($summary->{exit_code}) && $summary->{exit_code} != 0 && $summary->{exit_code} != 143) ? "FAILED" : "STOPPED";
-	}
-	$current->{result}{game_state} = $game_state;
-	return container_game_reply($current);
-}
-
-# Console input: one line appended to the game's console, only while it runs.
-sub container_game_command
-{
-	return container_game_reply(container_bad_encryption_response_without_decrypt())
-		unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
-	my ($home_id, $runtime_json, $line) = decrypt_params(@_);
-	my ($request, $request_error) = container_game_request_without_decrypt($runtime_json, $home_id);
-	return $request_error unless($request);
-	return container_game_failure(
-		status => "validation_failed", code => "invalid_command", category => "validation",
-		message => "Console command must be one line of at most 1024 characters."
-	) unless(defined($line) && $line =~ /\A[^\x00-\x1f\x7f]{1,1024}\z/);
-	my $runtime = container_runtime_adapter_without_decrypt();
-	my $current = $runtime->inspect($request);
-	return container_game_reply($current) unless($current->{success});
-	return container_game_failure(
-		status => "conflict", code => "not_running", category => "conflict",
-		message => "The server is not running."
-	) unless($current->{state} eq "running");
-	my $console = container_control_dir_without_decrypt($home_id) . "/console.in";
-	return container_game_failure(code => "console_unavailable", category => "runtime", message => "Console input is not available.")
-		if(-l $console || !-f $console);
-	open(my $fh, '>>', $console) or return container_game_failure(code => "console_unavailable", category => "runtime", message => "Console input is not available.");
-	print $fh "$line\n";
-	close($fh);
-	return container_game_reply(GSE::Container::Result->success(
-		status => "sent", state => "running", message => "Command sent.", target => $current->{target}
-	));
-}
-
-# Remove: deletes a stopped container. The game files stay on the host.
-sub container_game_remove
-{
-	return container_game_reply(container_bad_encryption_response_without_decrypt())
-		unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
-	my ($home_id, $runtime_json) = decrypt_params(@_);
-	my ($request, $request_error) = container_game_request_without_decrypt($runtime_json, $home_id);
-	return $request_error unless($request);
-	return container_game_reply(container_runtime_adapter_without_decrypt()->delete({ %$request, allow_absent => 1 }));
-}
-
-# Output the container itself printed (bounded), for when the game writes no log file yet.
-sub container_game_logs
-{
-	return container_game_reply(container_bad_encryption_response_without_decrypt())
-		unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
-	my ($home_id, $runtime_json, $lines) = decrypt_params(@_);
-	my ($request, $request_error) = container_game_request_without_decrypt($runtime_json, $home_id);
-	return $request_error unless($request);
-	return container_game_reply(container_runtime_adapter_without_decrypt()->logs({ %$request, lines => $lines }));
 }
 
 sub check_steam_cmd_client
@@ -2678,12 +1851,6 @@ sub universal_start_without_decrypt
 		return -12;
 	}
 
-	if(container_running_for_home_without_decrypt($home_id))
-	{
-		logger "HOME ID:$home_id is running in a container; native start refused.";
-		return -18;
-	}
-
 	my ($owner, $group) = gm_home_owner($home_id, 1);
 	my $screen_id = create_screen_id(SCREEN_TYPE_HOME, $home_id);
 
@@ -3090,8 +2257,7 @@ sub get_log
 
 	my $encoded_content = encode_list(@modedlines);
 	chdir AGENT_RUN_DIR;
-	if(is_screen_running_without_decrypt($screen_type, $home_id) == 1
-		|| ($screen_type eq SCREEN_TYPE_HOME && container_running_for_home_without_decrypt($home_id)))
+	if(is_screen_running_without_decrypt($screen_type, $home_id) == 1)
 	{
 		return "1;" . $encoded_content;
 	}
@@ -4808,8 +3974,6 @@ sub status_sample
 	my $volume1 = status_volume_window();
 	my $exe1 = status_read_proc_exe();
 	my $running = status_running_homes($parent1, $exe1);
-	my %before = status_container_usage({}, 0, $ticks1, $name1);
-    status_merge_container_pids($running, \%before);
     my @game_pids = map { @{ $_->{pids} } } values %$running;
 	my $threads1 = status_read_thread_ticks(@game_pids);
 	Time::HiRes::usleep(1000000);
@@ -4835,13 +3999,10 @@ sub status_sample
 	my $rss = status_read_proc_rss();
 	my @top_cpu = status_top_five(\%cpu_delta, $name2, $cpu_scale);
 	my @top_ram = status_top_five($rss, $name2, 0);
-	my %containers = status_container_usage(\%cpu_delta, $cpu_scale, $rss, $name2);
 	# Ticks one core gives in the window: $window counts the ticks of every core.
 	my $core_ticks = $elapsed * POSIX::sysconf(POSIX::_SC_CLK_TCK());
 	my $last = status_running_homes($parent2, status_read_proc_exe());
-	status_merge_container_pids($last, \%containers);
-	my @homes = status_home_lines($running, \%cpu_delta, $cpu_scale, $rss, \%containers, $threads1, $threads2, $core_ticks, $last, $detail1, $detail2, $elapsed);
-	my @container_lines = status_container_lines(\%containers, \%before, $detail1, $detail2, $elapsed);
+	my @homes = status_home_lines($running, \%cpu_delta, $cpu_scale, $rss, $threads1, $threads2, $core_ticks, $last, $detail1, $detail2, $elapsed);
 
 	my $uptime = 0;
 	if (open(my $fh, '<', '/proc/uptime')) { my $l = <$fh>; close($fh); $uptime = int(($l // '0') =~ /^(\d+)/ ? $1 : 0); }
@@ -4917,14 +4078,13 @@ sub status_sample
 	$out .= "baseline=$baseline\n" if $baseline ne '';
 	for my $i (1 .. scalar(@top_cpu)) { $out .= "proc_cpu.$i=$top_cpu[$i - 1]\n"; }
 	for my $i (1 .. scalar(@top_ram)) { $out .= "proc_ram.$i=$top_ram[$i - 1]\n"; }
-	$out .= "$_\n" foreach (@homes, @container_lines);
+	$out .= "$_\n" foreach @homes;
 	return $out;
 }
 
 # One line per game server with a status file:
 #   home.<id>=<state>|<cpu percent of the machine>|<RAM bytes>|<disk bytes>|<when the disk was measured>
-# CPU and RAM add up the game process and the bot with all their child processes, and the
-# server's own container (gse-h<id>-a<allocation>) when it runs in Docker.
+# CPU and RAM add up the game process and the bot with all their child processes.
 # Every game server in the homes index that has a status file: home id => { dir, state, pids }.
 # pids are the game process and the bot with all their children; empty when the server is stopped.
 sub status_running_homes
@@ -4998,17 +4158,6 @@ sub status_main_thread_cores
 	return $cores > 1 ? 1 : $cores;
 }
 
-sub status_merge_container_pids
-{
-    my ($homes, $containers) = @_;
-    for my $c (values %$containers) {
-        next unless defined $c->{home_id} && exists $homes->{$c->{home_id}};
-        my $home = $homes->{$c->{home_id}};
-        $home->{container} = 1;
-        $home->{pids} = [pid_union(@{$home->{pids}}, @{$c->{pids}})];
-    }
-}
-
 # Only a verified unified hierarchy can bound the game root automatically.
 # Record each ancestor quota since a leaf can say "max" inside a capped slice.
 sub status_cgroup_envelope
@@ -5068,7 +4217,7 @@ sub status_volume_window
 
 sub status_home_lines
 {
-	my ($running, $cpu_delta, $cpu_scale, $rss, $containers, $threads1, $threads2, $core_ticks, $last, $first_detail, $last_detail, $elapsed) = @_;
+	my ($running, $cpu_delta, $cpu_scale, $rss, $threads1, $threads2, $core_ticks, $last, $first_detail, $last_detail, $elapsed) = @_;
 	my @lines;
 	foreach my $id (sort { $a <=> $b } keys %$running)
 	{
@@ -5086,9 +4235,8 @@ sub status_home_lines
         $raw->{version} = 2;
         $raw->{home_id} = $id + 0;
         my $game_key = status_game_key(GAME_STARTUP_DIR, $id);
-        $game_key = container_read_control_file_without_decrypt($id, 'game_key') if ($game_key eq '' && $home->{container});
         $raw->{game_key} = $game_key if $game_key =~ /^[\w.-]+$/;
-        $raw->{backend} = $home->{container} ? 'docker' : 'native';
+        $raw->{backend} = 'native';
         my $build = status_install_build($home->{dir});
         $raw->{build} = $build if defined $build;
         $raw->{io_kind} = 'linux_storage_bytes';
@@ -5312,66 +4460,6 @@ sub status_measure_baseline
         $r{error} = "cannot write to $volume";
     }
     return \%r;
-}
-
-# CPU and RAM of every running Docker container, found from each process's cgroup
-# (".../docker-<id>.scope" or ".../docker/<id>"), so it needs no docker command per process.
-# Returns container id => { name, image, cpu, ram, process (the process using the most RAM), home_id }.
-sub status_container_usage
-{
-	my ($cpu_delta, $cpu_scale, $rss, $name) = @_;
-	my %by_id;
-	foreach my $pid (keys %$rss)
-	{
-		open(my $fh, '<', "/proc/$pid/cgroup") or next;
-		my $cgroup = do { local $/; <$fh> };
-		close($fh);
-		next unless (defined $cgroup && $cgroup =~ m{/docker[-/]([0-9a-f]{12,64})(?:\.scope)?\s*$}m);
-		my $c = $by_id{$1} ||= { cpu => 0, ram => 0, top_ram => -1, process => '' };
-		$c->{cpu} += ($cpu_delta->{$pid} || 0) * $cpu_scale;
-		push @{ $c->{pids} }, $pid;
-		$c->{ram} += $rss->{$pid} || 0;
-		if (($rss->{$pid} || 0) > $c->{top_ram})
-		{
-			$c->{top_ram} = $rss->{$pid} || 0;
-			$c->{process} = defined $name->{$pid} ? $name->{$pid} : '';
-		}
-	}
-	return %by_id unless (%by_id);
-	foreach my $line (`docker ps --no-trunc --format '{{.ID}}|{{.Names}}|{{.Image}}' 2>/dev/null`)
-	{
-		chomp($line);
-		my ($id, $cname, $image) = split(/\|/, $line, 3);
-		next unless (defined $image && $by_id{$id});
-		$by_id{$id}{name} = $cname;
-		$by_id{$id}{image} = $image;
-		$by_id{$id}{home_id} = $1 if ($cname =~ /^gse-h(\d+)-a\d+$/);
-	}
-	return %by_id;
-}
-
-# One line per container that is not a game server's own container:
-#   container.<n>=<name>|<image>|<cpu percent of the machine>|<RAM bytes>|<main process>
-sub status_container_lines
-{
-	my ($containers, $before, $start_detail, $end_detail, $elapsed) = @_;
-	my @lines;
-	my $n = 0;
-	foreach my $id (sort keys %$containers)
-	{
-		my $c = $containers->{$id};
-		next if (defined $c->{home_id});
-		my @text = map { my $v = defined $_ ? $_ : ''; $v =~ s/[|\r\n]//g; substr($v, 0, 60) } ($c->{name} // substr($id, 0, 12), $c->{image}, $c->{process});
-		$n++;
-        my $raw = process_window($before->{$id}{pids} || [], $c->{pids}, $start_detail, $end_detail, $elapsed);
-        $raw->{version} = 2;
-        $raw->{backend} = 'docker';
-        $raw->{container_id} = $id;
-        $raw->{io_kind} = 'linux_storage_bytes';
-        push @lines, "container_usage.$n=" . encode_json($raw);
-        push @lines, sprintf("container.%d=%s|%s|%.2f|%d|%s", $n, $text[0], $text[1], $c->{cpu}, $c->{ram}, $text[2]);
-	}
-	return @lines;
 }
 
 ### Return -1 In case of invalid param

@@ -100,63 +100,6 @@ Restart-time updates use the same SteamCMD preservation rule as install and repa
 
 If the updated agent does not listen on its RPC port before the timeout, the updater stops the failed instance, restores the backup, starts the previous agent, and records `rolled_back` or `failed` in `agent_core_update_state.json`.
 
-## Container Capability RPCs
-
-The Linux agent has the same opt-in container boundary as the Windows agent
-(`gse.container.v1`, shared module `GSE/Container/Runtime.pm`):
-
-- `container_capabilities`
-- `container_create`, `container_inspect`, `container_start`, `container_stop`,
-  `container_restart`, `container_delete`
-
-These are separate from the game-process RPCs. Existing Panel records keep
-calling `universal_start`, `stop_server`, `restart_server` and `server_status`.
-`container_capabilities` answers while the runtime is off, so the Panel can see
-that support is installed. The other methods refuse until
-`container_runtime_enabled => '1'` is set in `Cfg/Preferences.pm` (the default is
-`'0'`). Only the Docker adapter exists. The Panel has no wrapper for these RPCs yet.
-
-`agent_version` and `agent_resource_snapshot` also return `protocol_version` (1),
-which the Panel's Update Agent action checks before it sends a release.
-
-## Game servers in Docker (execution backend `docker`)
-
-A GSE game server can run in a container instead of a screen session. It keeps its home,
-`gamefiles` folder, FTP, file manager, ports and startup line. Native stays the default.
-
-Agent setup (per node): run `scripts/gse_container_host.sh all` and
-`scripts/gse_container_host.sh grant-agent <agent user>`, then in `Cfg/Preferences.pm` set
-`container_runtime_enabled => '1'` and `container_allowed_images` (comma-separated image
-prefixes, e.g. `eclipse-temurin:21-jre`). No image is allowed while the list is empty.
-
-RPCs (all return JSON text in the `gse.container.v1` result shape; `result.game_state` on status):
-
-| RPC | Arguments (before the encryption check value) |
-|---|---|
-| `container_game_start` | the 13 `universal_start` arguments, then `runtime_json` |
-| `container_game_stop` | `home_id`, `runtime_json` (`stop_command`, `timeout_seconds`) |
-| `container_game_status` | `home_id`, `runtime_json` (`readiness_port` = container port) |
-| `container_game_command` | `home_id`, `runtime_json`, one console line |
-| `container_game_logs` | `home_id`, `runtime_json`, line count |
-| `container_game_remove` | `home_id`, `runtime_json` (stopped containers only; files stay) |
-
-`runtime_json` = `{contract, target{server_id,home_id,allocation_id,owner_user_id}, payload{image{reference,digest,pull_policy}, resources{cpu_cores,memory_mb,memory_burst_mb?,pids_limit?}, ports{ip,assigned_blocks[],publish[]}, environment{}}, stop_command, timeout_seconds, readiness_port}`.
-
-The agent, not the Panel, decides what is mounted: `<home>/gamefiles` (checked: real path,
-no symlinks, owned by the server user, inside the home) at `/game`, and an agent-owned
-control folder read-only at `/run/gse` (`launch.sh`, `console.in`). The container runs as
-the server's Linux user with all capabilities dropped, no-new-privileges, a read-only root,
-PID/CPU/RAM limits (no swap unless `memory_burst_mb` is set), bounded logs and the
-`gse-games` network (no container-to-container traffic; the host firewall blocks the host
-and private ranges). Restarts: the Panel sends `on-failure:3`, so Docker restarts crashes
-only; a clean or panel stop stays stopped; the native watchdog is set to STOPPED for the
-home; and the agent starts containers marked RUNNING again after an agent or host restart.
-Disk quotas are not enforced (`storage_quota: false`). Native start returns `-18` while a
-container for the home runs, and container start refuses while a native copy runs.
-
-`game_state`: `CREATED`, `STARTING`, `ONLINE`, `STOPPED`, `FAILED`, `OOM`, `UNKNOWN`,
-`RUNTIME_UNAVAILABLE`. A failed RPC never means stopped.
-
 ## Hardware inventory
 
 `agent_hardware_inventory` returns a read-only description of the machine: CPU model and allowed CPUs, any cgroup CPU
@@ -185,7 +128,7 @@ while it runs, so every step is in one function (`main`, called on the last line
 helper that differs from the one it replaces reads from the wrong place and runs steps twice or stops half way.
 `tests/validate_update_helper_race.sh` runs the helper against a fake agent (see the header of the script for how to run it).
 
-## Status sample: per game server and container usage
+## Status sample: per game server usage
 
 `status_sample` (polled by the panel's status history poller) also returns one line per game
 server in the homes index that has a status file, the same as the Windows agent:
@@ -195,14 +138,14 @@ server in the homes index that has a status file, the same as the Windows agent:
 - `cpu`: percent of the whole machine over the one-second window the sample measures.
 - `ram`: bytes of resident memory.
 - CPU and RAM add up the game process and the bot with all their child processes (from the `pid`
-  in `status` and `bot-status`), plus the server's own container `gse-h<id>-a<allocation>`.
+  in `status` and `bot-status`).
 - `main_thread`: the busiest single thread of those processes over the same window, in cores
   (`1.000` = one core fully busy). Most game servers do their work on one main thread, so this shows
   whether a slower core could keep up. A panel that reads only five fields ignores it.
 - `usage.<id>=<json>` (version 2): raw telemetry for the same window, never percentages. Keys: `elapsed`
   (seconds), `cpu_seconds`, `thread_rate`, `read_bytes`, `write_bytes`, `read_ops`, `write_ops`,
-  `backend` (`native` or `docker`), `io_kind`, `build`, `version`. The processes of the game, its bot and
-  its container are counted once (union of PIDs). A process is identified by PID plus its start time, so a
+  `backend` (always `native`), `io_kind`, `build`, `version`. The processes of the game and its bot
+  are counted once (union of PIDs). A process is identified by PID plus its start time, so a
   reused PID, a changed process tree or a counter that went backwards leaves that metric out (unknown).
   The panel (includes/resource_model.php) turns this into normalized demand using the host's calibration.
   Test: tests/status_main_thread_test.pl.
@@ -221,12 +164,3 @@ hours under half) in a background child at idle CPU and disk priority: one threa
 for one second (`cpu_score`, KB per second), 8 MB written and fsynced on the game volume
 (`disk_write_mb_s`) and 32 fsynced 4 KB writes (`fsync_ms_avg`, `fsync_ms_p95`). The test file is
 removed afterwards. `error` is set when the volume could not be written.
-
-Docker containers that do not belong to a game server get their own lines, so workloads the panel
-does not manage (such as a test server started by hand) are measured too:
-
-    container.<n>=<name>|<image>|<cpu>|<ram>|<main process>
-
-A process belongs to a container when its cgroup ends in `docker-<id>.scope` or `docker/<id>`.
-Names and images come from `docker ps`; when the agent user cannot run docker, the name is the
-short container id and the image is empty. The main process is the one using the most RAM.
