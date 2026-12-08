@@ -2,7 +2,6 @@
 	screen_log_local => '1',
 	delete_logs_after => '30',
 	manages_ftp => '1',
-	ftp_method => 'PureFTPd',
 	autorestart_server => '1',
 	protocol_shutdown_waittime => '10',
 	PortValidationEnabled => '1',

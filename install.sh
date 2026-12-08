@@ -194,10 +194,8 @@ install_service() {
 		return 0
 	fi
 
-	# Game servers run as the agent's account, each in its own scope of that account's systemd user
-	# manager, so they keep running while the agent's service restarts. Lingering keeps the user
-	# manager running without a login.
-	loginctl enable-linger "$agent_user"
+	# The agent's only root rights: the gse-root helper (and lingering for the game scopes).
+	bash "${install_dir}/root-helper/install-root-helper.sh" "$agent_user" "$(getent passwd "$agent_user" | cut -d: -f6)" "$service_name"
 
 	cp "${install_dir}/systemd/agent_core.service" "$unit_path"
 	sed -i \
@@ -292,8 +290,9 @@ remove_managed_agent_files() {
 	local install_dir="$1"
 	local managed_dirs=(
 		ArmaBE Crypt EHCP File Frontier IspConfig KKrcon Minecraft Time
-		db docs documentation includes php-query prereq systemd
+		db docs documentation includes php-query prereq root-helper systemd
 	)
+	# EHCP and IspConfig (old FTP backends) were removed 2026-12-08; listed so an upgrade deletes them.
 	# db/ and resource_usage_test.pl belonged to the old resource stats database (removed 2026-11-29);
 	# they stay in these lists so an upgrade deletes the old copies.
 	local managed_files=(

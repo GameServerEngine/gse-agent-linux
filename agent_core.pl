@@ -140,8 +140,8 @@ use constant SCHED_PID => Path::Class::File->new(AGENT_RUN_DIR, 'Schedule', 'sch
 use constant SCHED_TASKS => Path::Class::File->new(AGENT_RUN_DIR, 'Schedule', 'scheduler.tasks');
 use constant SCHED_LOG_FILE => Path::Class::File->new(AGENT_RUN_DIR, 'Schedule', 'scheduler.log');
 
-$Cfg::Config{sudo_password} =~ s/('+)/'\"$1\"'/g;
-our $SUDOPASSWD = $Cfg::Config{sudo_password};
+# The only command the agent runs as root (sudoers allows exactly this one): see root-helper/gse-root.
+use constant GSE_ROOT => '/usr/local/sbin/gse-root';
 my $no_startups	= 0;
 my $clear_startups = 0;
 our $log_std_out = 0;
@@ -316,9 +316,9 @@ sub cleanup_server_content_pid_group_without_decrypt
 			next if($killed{$pid});
 			$killed{$pid} = 1;
 			logger "Stopping server-content $role PID $pid from $pid_file.";
-			sudo_exec_without_decrypt("kill -TERM $pid >/dev/null 2>&1 || true", $as_user);
+			kill('TERM', $pid);
 			sleep 1 if($wanted_role eq "watchdog");
-			sudo_exec_without_decrypt("kill -KILL $pid >/dev/null 2>&1 || true", $as_user);
+			kill('KILL', $pid);
 			next;
 		}
 		push(@remaining, $original);
@@ -523,13 +523,13 @@ if ( ! chmod 01777, SCREEN_LOGS_DIR ){
 }
 
 my $groupCommandScreenLogs = "chmod -Rf g-s '" . SCREEN_LOGS_DIR . "'";
-sudo_exec_without_decrypt($groupCommandScreenLogs);
+agent_exec($groupCommandScreenLogs);
 
 $groupCommandScreenLogs = "find '" . SCREEN_LOGS_DIR  . "' -type d | xargs chmod g+s";
-sudo_exec_without_decrypt($groupCommandScreenLogs);
+agent_exec($groupCommandScreenLogs);
 
 $groupCommandScreenLogs = "find '" . SCREEN_LOGS_DIR  . "' -type d | xargs setfacl -d -m u::rwX,g::rwX,o::-";
-sudo_exec_without_decrypt($groupCommandScreenLogs);
+agent_exec($groupCommandScreenLogs);
 
 # Check the global shared games folder
 if (!-d SHARED_GAME_TMP_DIR && !mkdir SHARED_GAME_TMP_DIR)
@@ -845,7 +845,7 @@ if(-e Path::Class::File->new(FD_DIR, 'Settings.pm'))
 		my ($path) = @_;
 		return 1 unless -e $path;
 		secure_path_without_decrypt('chattr-i', $path);
-		sudo_exec_without_decrypt("rm -rf -- '$path'");
+		File::Path::remove_tree($path);
 		return -e $path ? 0 : 1;
 	}
 
@@ -869,10 +869,8 @@ if(-e Path::Class::File->new(FD_DIR, 'Settings.pm'))
 			my $used = 0;
 			if (-d $home)
 			{
-				my $du = sudo_exec_without_decrypt("du -sk -- '$home'");
-				my ($ok, $enc) = split(/;/, $du, 2);
-				my @lines = ($ok eq '1') ? map { decode_base64($_) } grep { length } split(/\\n/, $enc) : ();
-				$used = ($lines[0] && $lines[0] =~ /^(\d+)/) ? $1 : -1;
+				my $du = `du -sk -- '$home' 2>/dev/null`;
+				$used = ($du && $du =~ /^(\d+)/) ? $1 : -1;
 			}
 			return "1;" . encode_list('ok', $free, $used);
 		}
@@ -884,10 +882,10 @@ if(-e Path::Class::File->new(FD_DIR, 'Settings.pm'))
 			my @st = stat($home);
 			rename($home, $parked) or return "1;" . encode_list('error', "rename_failed: $!");
 			# A fresh server folder, as on a new server: the management home and its gamefiles folder,
-			# with the old folder's owner and mode.
+			# with the old folder's mode.
 			foreach my $dir ($home, "$home/gamefiles")
 			{
-				sudo_exec_without_decrypt(sprintf("install -d -o %d -g %d -m %04o -- '%s'", $st[4], $st[5], $st[2] & 07777, $dir));
+				mkdir($dir) and chmod($st[2] & 07777, $dir);
 			}
 			if (!-d $home || !-d "$home/gamefiles")
 			{
@@ -1173,7 +1171,6 @@ my $d = Frontier::Daemon::GSP::Forking->new(
 				 installation_cancel			=> \&installation_cancel,
 				 rsync_progress			   		=> \&rsync_progress,
 				 restart_server			   		=> \&restart_server,
-				 sudo_exec						=> \&sudo_exec,
 				 master_server_update			=> \&master_server_update,
 				 secure_path					=> \&secure_path,
 				 get_chattr						=> \&get_chattr,
@@ -1323,13 +1320,10 @@ sub get_home_pids
 	my $screen_id = create_screen_id(SCREEN_TYPE_HOME, $home_id);
 	my ($pid, @pids);
 
-	my $as_user = find_user_by_screen_id($screen_id);
-
-	my $ret = sudo_exec_without_decrypt('screen -ls | grep -E -o "[0-9]+\.'.$screen_id.'"', $as_user);
+	my $ret = agent_exec('screen -ls | grep -E -o "[0-9]+\.'.$screen_id.'"');
 	my ($retval, $enc_out) = split(/;/, $ret, 2);
 	if($retval != 1)
 	{
-		logger "Unable to get pids, probably a bad sudo password or not in sudoers list.";
 		return ();
 	}
 
@@ -2317,10 +2311,8 @@ sub is_screen_running_without_decrypt
 
 	my $screen_id = create_screen_id($screen_type, $home_id);
 
-	my $as_user = find_user_by_screen_id($screen_id);
-
 	# A screen whose server was stopped can leave a dead socket behind; it does not count.
-	my $ret = sudo_exec_without_decrypt('screen -wipe >/dev/null 2>&1; screen -list | grep '.$screen_id.' | grep -v "(Dead"', $as_user);
+	my $ret = agent_exec('screen -wipe >/dev/null 2>&1; screen -list | grep '.$screen_id.' | grep -v "(Dead"');
 
 	my ($retval, $enc_out) = split(/;/, $ret, 2);
 
@@ -2770,11 +2762,10 @@ sub renice_process_without_decrypt
 		  "Renicing pids [ @pids ] from home_id $home_id with nice value $nice.";
 		foreach my $pid (@pids)
 		{
-			my $ret = sudo_exec_without_decrypt('/usr/bin/renice '.$nice.' '.$pid);
-			($ret) = split(/;/, $ret, 2);
-			if($ret != 1)
+			my ($rc) = gse_root('renice', $nice, $pid);
+			if($rc != 0)
 			{
-				logger "Unable to renice process, probably bad sudo password or not in sudoers list.";
+				logger "Unable to renice process $pid (gse-root exit $rc).";
 				return -1
 			}
 		}
@@ -3194,10 +3185,9 @@ sub send_rcon_command
 	if ($control_protocol eq "lcon")
 	{
 		my $screen_id = create_screen_id(SCREEN_TYPE_HOME, $home_id);
-		my $as_user = find_user_by_screen_id($screen_id);
 		my $ScreenCommand = 'screen -S '.$screen_id.' -p 0 -X stuff "'.$rconCommand.'$(printf \\\\r)"';
 		logger "Sending legacy console command to ".$screen_id.": \n$rconCommand \n .";
-		my $ret = sudo_exec_without_decrypt($ScreenCommand, $as_user);
+		my $ret = agent_exec($ScreenCommand);
 		my ($retval, $enc_out) = split(/;/, $ret, 2);
 		if($retval == 1)
 		{
@@ -3517,7 +3507,12 @@ sub writefile
 sub rebootnow
 {
 	return "Bad Encryption Key" unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
-	sudo_exec_without_decrypt('sleep 10s; shutdown -r now');
+	my ($rc) = gse_root('reboot');
+	if($rc != 0)
+	{
+		logger "System reboot refused (gse-root exit $rc; at most one restart an hour).";
+		return 0;
+	}
 	logger "Scheduled system reboot to occur in 10 seconds successfully!";
 	return 1;
 }
@@ -3678,7 +3673,7 @@ sub lock_additional_files_logic{
 	foreach my $relative (@relative_paths){
 		my $fullPath = $homedir . "/" . $relative;
 		if($returnString){
-			$commandStr .= "echo '".$SUDOPASSWD."' | sudo -S -p \" \" sh -c \"" . secure_path_without_decrypt($chattr_action, $fullPath, $returnType) . "\" > /dev/null 2>&1" . "\n";
+			$commandStr .= secure_path_without_decrypt($chattr_action, $fullPath, $returnType) . " > /dev/null 2>&1\n";
 		}else{
 			secure_path_without_decrypt($chattr_action, $fullPath);
 		}
@@ -3825,11 +3820,10 @@ sub create_secure_script
 	print FILE	"chmod 771 '$exec_folder_path'\n".
 				"chmod 750 '$exec_path'\n".
 				"chmod +x '$exec_path'\n".
-				"chattr +i '$exec_path'\n".
+				"sudo -n " . GSE_ROOT . " lock '$exec_path'\n".
 				"rm -f '$sec'";
 	close FILE;
 	chmod 0770, $secure;
-	sudo_exec_without_decrypt("chown 0:0 '$sec'");
 	return 0;
 }
 
@@ -3841,12 +3835,7 @@ sub check_b4_chdir
 	{
 		logger "$path does not exist yet. Trying to create it...";
 
-		eval { mkpath($path); 1 } or logger "Error creating $path with Perl mkpath command. Errno: $! - Trying again with sudo...";
-
-		if (!-e $path)
-		{
-			sudo_exec_without_decrypt('mkdir -p ' . $path);
-		}
+		eval { mkpath($path); 1 } or logger "Error creating $path with Perl mkpath command. Errno: $!";
 
 		if (!-e $path)
 		{
@@ -3869,34 +3858,18 @@ sub set_path_ownership
 {
 	my ($owner, $group, $path, $skipChattr) = @_;
 
-	my $owner_uid = `id -u $owner`;
-	chomp $owner_uid;
-	my $group_uid = `id -g $group`;
-	chomp $group_uid;
-
 	# Remove immutable flag recursivelly
 	if(!$skipChattr){
 		secure_path_without_decrypt('chattr-i', $path);
 	}
 
-	# Set owner and perms on it recursivelly as well
-	my $chownCommand = "chown -Rf $owner_uid:$group_uid '$path'";
-	my $chmodCommand = "chmod -Rf ug+rwx '$path'";
-	my $chmodCommandDir = "find '$path' -type d -exec chmod o+rx {} +";
-	sudo_exec_without_decrypt($chownCommand);
-	sudo_exec_without_decrypt($chmodCommand);
-	sudo_exec_without_decrypt($chmodCommandDir);
-
-	# find -exec passes names as arguments, so customer file names are never parsed by a root shell.
-	my $groupCommand = "find '$path' -type d -exec chmod g+s {} +";
-	sudo_exec_without_decrypt($groupCommand);
-
-	$groupCommand = "find '$path' -type d -exec setfacl -d -m u::rwX,g::rwX,o::rx {} +";
-	sudo_exec_without_decrypt($groupCommand);
-
-	# Remove perms for other users
-	$chmodCommand = "find '$path' -type f -exec chmod o-rwx {} +";
-	sudo_exec_without_decrypt($chmodCommand);
+	# Every file belongs to the agent's account, so only the modes are set, as the agent.
+	# find -exec passes names as arguments, so customer file names are never parsed by a shell.
+	agent_exec("chmod -Rf ug+rwx '$path'");
+	agent_exec("find '$path' -type d -exec chmod o+rx {} +");
+	agent_exec("find '$path' -type d -exec chmod g+s {} +");
+	agent_exec("find '$path' -type d -exec setfacl -d -m u::rwX,g::rwX,o::rx {} +");
+	agent_exec("find '$path' -type f -exec chmod o-rwx {} +");
 
 	return 0;
 }
@@ -3930,7 +3903,7 @@ sub create_bash_scripts
 	print FILE "cd '$home_path'\n".
 			   "SECURE_SCRIPT='$tmp_secure_script'\n".
 			   "if [ ! -f \"\$SECURE_SCRIPT\" ] && [ -f '$legacy_secure_script' ]; then SECURE_SCRIPT='$legacy_secure_script'; fi\n".
-			   "if [ -f \"\$SECURE_SCRIPT\" ]; then echo '".$SUDOPASSWD."' | sudo -S -p \" \" bash \"\$SECURE_SCRIPT\"; rm -f \"\$SECURE_SCRIPT\"; fi\n".
+			   "if [ -f \"\$SECURE_SCRIPT\" ]; then bash \"\$SECURE_SCRIPT\"; rm -f \"\$SECURE_SCRIPT\"; fi\n".
 			   "cd '$bash_scripts_path'\n".
 			   "rm -f preinstall.sh\n".
 			   "rm -f postinstall.sh\n".
@@ -5479,13 +5452,10 @@ sub remove_home
 		return 0;
 	}
 
-	my $owner = get_path_owner($home_path_del);
 	secure_path_without_decrypt('chattr-i', $home_path_del);
-	my $deleted_home_dir = sudo_exec_without_decrypt('rm -rf \''.$home_path_del.'\'');
+	File::Path::remove_tree($home_path_del);
 
-
-	my ($retval, $enc_out) = split(/;/, $deleted_home_dir, 2);
-	if ($retval == 1){
+	if (!-e $home_path_del){
 		logger "Deletetion of $home_path_del successful!";
 	}else{
 		logger "Deletetion of $home_path_del failed!";
@@ -5572,121 +5542,60 @@ sub restart_server_without_decrypt
 	}
 }
 
-sub find_user_by_screen_id
+
+# Runs the root helper with sudo. Returns (exit code, output). Exit 2 means it refused the arguments.
+sub gse_root
 {
-	my ($screen_id) = @_;
+	return gse_root_stdin(undef, @_);
+}
 
-	my $screen_user = AGENT_USER;
-
-	my $ret = sudo_exec_without_decrypt('find /var/run/screen -name "*'.$screen_id.'"');
-
-	my ($retval, $enc_out) = split(/;/, $ret, 2);
-
-	if($retval != 1)
+sub gse_root_stdin
+{
+	my ($input, @args) = @_;
+	my $pid = open(my $fh, '-|');
+	return (-1, '') unless defined $pid;
+	if($pid == 0)
 	{
-		return $screen_user;
-	}
-
-	if( defined($enc_out) && $enc_out =~ /^(.+)\\n/ )
-	{
-		my @dec_out = ();
-		foreach my $line (split /\\n/, $enc_out) {
-			my $dec_line = decode_base64($line);
-			push @dec_out, $dec_line;
-		}
-
-		my @path_parts = split /\//, $dec_out[0];
-
-		if ($#path_parts == 5)
+		if(defined $input)
 		{
-			if($path_parts[5] =~ /^(\d+)\.$screen_id$/)
-			{
-				if ($path_parts[4] =~ /^S-/)
-				{
-					my $parseval = $path_parts[4];
-					$parseval =~ s/^S-//g;
-					my $uid = `id -u $parseval`;
-					if( $uid =~ /^(\d+)$/ )
-					{
-						$screen_user = $parseval;
-					}
-				}
-			}
+			pipe(my $r, my $w) or POSIX::_exit(127);
+			if(my $writer = fork()) { close $w; open(STDIN, '<&', $r); }
+			else { close $r; print $w $input; close $w; POSIX::_exit(0); }
 		}
+		else
+		{
+			open(STDIN, '<', '/dev/null');
+		}
+		open(STDERR, '>&', \*STDOUT);
+		CORE::exec { '/usr/bin/sudo' } 'sudo', '-n', GSE_ROOT, @args or POSIX::_exit(127);
 	}
+	local $/;
+	my $out = <$fh>;
+	close $fh;
+	my $rc = ($? & 127) ? 128 + ($? & 127) : ($? >> 8);
+	return ($rc, defined $out ? $out : '');
+}
 
-	return $screen_user;
+# Runs a shell command as the agent. Returns "1;" + the encoded output lines, or -1 when it failed
+# (the reply format of the old root runner, which the callers read).
+sub agent_exec
+{
+	my ($command) = @_;
+	my @lines = `$command 2>&1; echo \$?`;
+	chomp(@lines);
+	my $rc = pop(@lines);
+	return (defined $rc && $rc eq '0') ? "1;" . encode_list(@lines) : -1;
 }
 
 sub get_path_owner
 {
 	my ($path) = @_;
-
-	my $path_owner = AGENT_USER;
-
-	if(-d $path)
-	{
-		my $ret = sudo_exec_without_decrypt('stat -c "%U" "'.$path.'"');
-
-		my ($retval, $enc_out) = split(/;/, $ret, 2);
-
-		if($retval != 1)
-		{
-			return $path_owner;
-		}
-
-		if( defined($enc_out) && $enc_out =~ /^(.+)\\n/ )
-		{
-			my @dec_out = ();
-			foreach my $line (split /\\n/, $enc_out) {
-				my $dec_line = decode_base64($line);
-				push @dec_out, $dec_line;
-			}
-
-			my $parseval = $dec_out[0];
-			my $uid = `id -u $parseval`;
-
-			if( $uid =~ /^(\d+)$/ )
-			{
-				$path_owner = $parseval;
-			}
-		}
-	}
-
-	return $path_owner;
+	my @st = stat($path);
+	my $name = @st ? getpwuid($st[4]) : undef;
+	return defined $name ? $name : AGENT_USER;
 }
 
-sub sudo_exec
-{
-	return "Bad Encryption Key" unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
-	my $sudo_exec = &decrypt_param(@_);
-	return sudo_exec_without_decrypt($sudo_exec);
-}
 
-sub sudo_exec_without_decrypt
-{
-	my ($sudo_exec, $as_user) = @_;
-	$sudo_exec =~ s/('+)/'"$1"'/g;
-	if( !defined($as_user) )
-	{
-		$as_user = "root";
-	}
-
-	my $command = "echo '$SUDOPASSWD'|sudo -kS -p \"<prompt>\" su -c '$sudo_exec;echo \$?' $as_user 2>&1";
-	my @cmdret = qx($command);
-	$cmdret[0] =~ s/^<prompt>//g if defined $cmdret[0];
-	chomp(@cmdret);
-
-	my $ret = pop(@cmdret);
-	chomp($ret);
-
-	if ("X$ret" eq "X0")
-	{
-		return "1;".encode_list(@cmdret);
-	}
-
-	return -1;
-}
 
 sub secure_path
 {
@@ -5698,397 +5607,57 @@ sub secure_path
 sub secure_path_without_decrypt
 {
 	my ($action, $file_path, $returnType) = @_;
-	my $checkIfFileExists = 1;
+	my $as_string = (defined $returnType && $returnType eq "str");
 
-	if(defined $returnType && $returnType eq "str"){
-		$checkIfFileExists = 0;
+	return -1 unless($action eq "chattr+i" || $action eq "chattr-i");
+	return -1 if(!$as_string && !-e $file_path);
+	my $op = $action eq "chattr+i" ? 'lock' : 'unlock';
+	if($as_string){
+		(my $quoted = $file_path) =~ s/'/'\\''/g;
+		return "sudo -n " . GSE_ROOT . " $op '$quoted'";
 	}
-
-	if($checkIfFileExists){
-		if(! -e $file_path){
-			return -1;
-		}
-	}
-
-	$file_path =~ s/('+)/'\"$1\"'/g;
-	if($action eq "chattr+i")
-	{
-		if(defined $returnType && $returnType eq "str"){
-			return 'chattr -Rf +i \''.$file_path.'\'';
-		}else{
-			return sudo_exec_without_decrypt('chattr -Rf +i \''.$file_path.'\'');
-		}
-	}
-	elsif($action eq "chattr-i")
-	{
-		if(defined $returnType && $returnType eq "str"){
-			return 'chattr -Rf -i \''.$file_path.'\'';
-		}else{
-			return sudo_exec_without_decrypt('chattr -Rf -i \''.$file_path.'\'');
-		}
-	}
-
-	return -1;
+	my ($rc) = gse_root($op, $file_path);
+	return $rc == 0 ? 1 : -1;
 }
 
 sub get_chattr
 {
 	return "Bad Encryption Key" unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
 	my ($file_path) = decrypt_params(@_);
-	my $file = $file_path;
-	$file_path =~ s/('+)/'\"$1\"'/g;
-	return sudo_exec_without_decrypt('(lsattr \''.$file_path.'\' | sed -e "s#'.$file.'##g")|grep -o i');
+	(my $quoted = $file_path) =~ s/'/'\\''/g;
+	my $flags = `lsattr -d -- '$quoted' 2>/dev/null`;
+	return (defined $flags && $flags =~ /^\S*i\S*\s/) ? "1;" . encode_list('i') : -1;
 }
 
 sub ftp_mgr
 {
 	return "Bad Encryption Key" unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
 	my ($action, $login, $password, $home_path) = decrypt_params(@_);
+	return 0 unless(preference_enabled('manages_ftp', 'manages_ftp', '1'));
 
-	my $uid = `id -u`;
-	chomp $uid;
-	my $gid = `id -g`;
-	chomp $gid;
-
-	$login =~ s/('+)/'\"$1\"'/g;
-	$password =~ s/('+)/'\"$1\"'/g;
-	$home_path =~ s/('+)/'\"$1\"'/g;
-
-	if(preference_enabled('manages_ftp', 'manages_ftp', '1')){
-		if( defined($Cfg::Preferences{ftp_method}) && $Cfg::Preferences{ftp_method} eq "IspConfig")
-		{
-			use constant ISPCONFIG_DIR => Path::Class::Dir->new(AGENT_RUN_DIR, 'IspConfig');
-			use constant FTP_USERS_DIR => Path::Class::Dir->new(ISPCONFIG_DIR, 'ftp_users');
-
-			if (!-d FTP_USERS_DIR && !mkdir FTP_USERS_DIR)
-			{
-				print "Could not create " . FTP_USERS_DIR . " directory $!.";
-				return -1;
-			}
-
-			chdir ISPCONFIG_DIR;
-
-			if($action eq "list")
-			{
-				my $users_list;
-				opendir(USERS, FTP_USERS_DIR);
-				while (my $username = readdir(USERS))
-				{
-					# Skip . and ..
-					next if $username =~ /^\./;
-					$users_list .= `php-cgi -f sites_ftp_user_get.php username=\'$username\'`;
-				}
-				closedir(USERS);
-				if( defined($users_list) )
-				{
-					return "1;".encode_list($users_list);
-				}
-			}
-			elsif($action eq "userdel")
-			{
-				return "1;".encode_list(`php-cgi -f sites_ftp_user_delete.php username=\'$login\'`);
-			}
-			elsif($action eq "useradd")
-			{
-				return "1;".encode_list(`php-cgi -f sites_ftp_user_add.php username=\'$login\' password=\'$password\' dir=\'$home_path\' uid=$uid gid=$gid`);
-			}
-			elsif($action eq "passwd")
-			{
-				return "1;".encode_list(`php-cgi -f sites_ftp_user_update.php type=passwd username=\'$login\' password=\'$password\'`);
-			}
-			elsif($action eq "show")
-			{
-				return "1;".encode_list(`php-cgi -f sites_ftp_user_get.php type=detail username=\'$login\'`);
-			}
-			elsif($action eq "usermod")
-			{
-				return "1;".encode_list(`php-cgi -f sites_ftp_user_update.php username=\'$login\' password=\'$password\'`);
-			}
-		}
-		elsif(defined($Cfg::Preferences{ftp_method}) && $Cfg::Preferences{ftp_method} eq "EHCP" && (-e "/etc/init.d/ehcp" || -e "/lib/systemd/system/ehcp.service" || -e "/etc/systemd/system/ehcp.service" ))
-		{
-			use constant EHCP_DIR => Path::Class::Dir->new(AGENT_RUN_DIR, 'EHCP');
-
-			chdir EHCP_DIR;
-			my $phpScript;
-			my $phpOut;
-
-			chmod 0777, 'ehcp_ftp_log.txt';
-
-			# In order to access the FTP files, the vsftpd user needs to be added to the GSE agent group
-			sudo_exec_without_decrypt("usermod -a -G '$gid' ftp");
-			sudo_exec_without_decrypt("usermod -a -G '$gid' vsftpd");
-
-			if($action eq "list")
-			{
-				return "1;".encode_list(`php-cgi -f listAllUsers.php`);
-			}
-			elsif($action eq "userdel")
-			{
-				$phpScript = `php-cgi -f delAccount.php username=\'$login\'`;
-				$phpOut = `php-cgi -f syncftp.php`;
-				return $phpScript;
-			}
-			elsif($action eq "useradd")
-			{
-				$phpScript = `php-cgi -f addAccount.php username=\'$login\' password=\'$password\' dir=\'$home_path\' uid=$uid gid=$gid`;
-				$phpOut = `php-cgi -f syncftp.php`;
-				return $phpScript;
-			}
-			elsif($action eq "passwd")
-			{
-				$phpScript = `php-cgi -f updatePass.php username=\'$login\' password=\'$password\'`;
-				$phpOut = `php-cgi -f syncftp.php`;
-				return $phpScript ;
-			}
-			elsif($action eq "show")
-			{
-				return "1;".encode_list(`php-cgi -f showAccount.php username=\'$login\'`);
-			}
-			elsif($action eq "usermod")
-			{
-				$phpScript = `php-cgi -f updateInfo.php username=\'$login\' password=\'$password\'`;
-				$phpOut = `php-cgi -f syncftp.php`;
-				return $phpScript;
-			}
-		}
-		elsif(defined($Cfg::Preferences{ftp_method}) && $Cfg::Preferences{ftp_method} eq "proftpd" && -e $Cfg::Preferences{proftpd_conf_path})
-		{
-			chdir $Cfg::Preferences{proftpd_conf_path};
-			if($action eq "list")
-			{
-				my $users;
-				open(PASSWD, 'ftpd.passwd');
-				while (<PASSWD>) {
-					chomp;
-					my($login, $passwd, $uid, $gid, $gcos, $home, $shell) = split(/:/);
-					$users .= "$login\t$home\n";
-				}
-				close(PASSWD);
-				return "1;".encode_list($users);
-			}
-			elsif($action eq "userdel")
-			{
-				return sudo_exec_without_decrypt("ftpasswd --passwd --delete-user --name='$login'");
-			}
-			elsif($action eq "useradd")
-			{
-				return sudo_exec_without_decrypt("echo '$password' | ftpasswd --passwd --name='$login' --home='$home_path' --shell=/bin/false --uid=$uid --gid=$gid --stdin");
-			}
-			elsif($action eq "passwd")
-			{
-				return sudo_exec_without_decrypt("echo '$password' | ftpasswd --passwd --change-password --name='$login' --stdin");
-			}
-			elsif($action eq "show")
-			{
-				return 1;
-			}
-			elsif($action eq "usermod")
-			{
-				return 1;
-			}
-			chdir AGENT_RUN_DIR;
-		}
-		else
-		{
-			if($action eq "list")
-			{
-				return sudo_exec_without_decrypt("pure-pw list");
-			}
-			elsif($action eq "userdel")
-			{
-				return sudo_exec_without_decrypt("pure-pw userdel '$login' && pure-pw mkdb");
-			}
-			elsif($action eq "useradd")
-			{
-				return sudo_exec_without_decrypt("(echo '$password'; echo '$password') | pure-pw useradd '$login' -u $uid -g $gid -d '$home_path' && pure-pw mkdb");
-			}
-			elsif($action eq "passwd")
-			{
-				return sudo_exec_without_decrypt("(echo '$password'; echo '$password') | pure-pw passwd '$login' && pure-pw mkdb");
-			}
-			elsif($action eq "show")
-			{
-				return sudo_exec_without_decrypt("pure-pw show '$login'");
-			}
-			elsif($action eq "usermod")
-			{
-				my $update_account = "pure-pw usermod '$login' -u $uid -g $gid";
-
-				my @account_settings = split /[\n]+/, $password;
-
-				foreach my $setting (@account_settings) {
-					my ($key, $value) = split /[\t]+/, $setting;
-
-					if( $key eq 'Directory' )
-					{
-						$value =~ s/('+)/'\"$1\"'/g;
-						$update_account .= " -d '$value'";
-					}
-
-					if( $key eq 'Full_name' )
-					{
-						if(  $value ne "" )
-						{
-							$value =~ s/('+)/'\"$1\"'/g;
-							$update_account .= " -c '$value'";
-						}
-						else
-						{
-							$update_account .= ' -c ""';
-						}
-					}
-
-					if( $key eq 'Download_bandwidth' && $value ne ""  )
-					{
-						my $Download_bandwidth;
-						if($value eq 0)
-						{
-							$Download_bandwidth = "\"\"";
-						}
-						else
-						{
-							$Download_bandwidth = $value;
-						}
-						$update_account .= " -t " . $Download_bandwidth;
-					}
-
-					if( $key eq 'Upload___bandwidth' && $value ne "" )
-					{
-						my $Upload___bandwidth;
-						if($value eq 0)
-						{
-							$Upload___bandwidth = "\"\"";
-						}
-						else
-						{
-							$Upload___bandwidth = $value;
-						}
-						$update_account .= " -T " . $Upload___bandwidth;
-					}
-
-					if( $key eq 'Max_files' )
-					{
-						if( $value eq "0" )
-						{
-							$update_account .= ' -n ""';
-						}
-						elsif( $value ne "" )
-						{
-							$update_account .= " -n " . $value;
-						}
-						else
-						{
-							$update_account .= ' -n ""';
-						}
-					}
-
-					if( $key eq 'Max_size' )
-					{
-						if( $value ne "" && $value ne "0" )
-						{
-							$update_account .= " -N " . $value;
-						}
-						else
-						{
-							$update_account .= ' -N ""';
-						}
-					}
-
-					if( $key eq 'Ratio' && $value ne ""  )
-					{
-						my($upload_ratio,$download_ratio) = split/:/,$value;
-
-						if($upload_ratio eq "0")
-						{
-							$upload_ratio = "\"\"";
-						}
-						$update_account .= " -q " . $upload_ratio;
-
-						if($download_ratio eq "0")
-						{
-							$download_ratio = "\"\"";
-						}
-						$update_account .= " -Q " . $download_ratio;
-					}
-
-					if( $key eq 'Allowed_client_IPs' )
-					{
-						if( $value ne "" )
-						{
-							$update_account .= " -r " . $value;
-						}
-						else
-						{
-							$update_account .= ' -r ""';
-						}
-					}
-
-					if( $key eq 'Denied__client_IPs' )
-					{
-						if( $value ne "" )
-						{
-							$update_account .= " -R " . $value;
-						}
-						else
-						{
-							$update_account .= ' -R ""';
-						}
-					}
-
-					if( $key eq 'Allowed_local__IPs' )
-					{
-						if( $value ne "" )
-						{
-							$update_account .= " -i " . $value;
-						}
-						else
-						{
-							$update_account .= ' -i ""';
-						}
-					}
-
-					if( $key eq 'Denied__local__IPs' )
-					{
-						if( $value ne "" )
-						{
-							$update_account .= " -I " . $value;
-						}
-						else
-						{
-							$update_account .= ' -I ""';
-						}
-					}
-
-
-					if( $key eq 'Max_sim_sessions' && $value ne "" )
-					{
-						$update_account .= " -y " . $value;
-					}
-
-					if ( $key eq 'Time_restrictions'  )
-					{
-						if( $value eq "0000-0000")
-						{
-							$update_account .= ' -z ""';
-						}
-						elsif( $value ne "" )
-						{
-							$update_account .= " -z " . $value;
-						}
-						else
-						{
-							$update_account .= ' -z ""';
-						}
-					}
-				}
-				$update_account .=" && pure-pw mkdb";
-				# print $update_account;
-				return sudo_exec_without_decrypt($update_account);
-			}
-		}
+	# Pure-FTPd accounts, through the root helper (it fixes the account's uid and gid to the agent's).
+	my ($rc, $out);
+	if($action eq "list" || $action eq "show" || $action eq "userdel")
+	{
+		($rc, $out) = gse_root('ftp', $action, ($action eq "list" ? () : ($login)));
 	}
-	return 0;
+	elsif($action eq "useradd")
+	{
+		($rc, $out) = gse_root_stdin("$password\n", 'ftp', 'useradd', $login, $home_path);
+	}
+	elsif($action eq "passwd")
+	{
+		($rc, $out) = gse_root_stdin("$password\n", 'ftp', 'passwd', $login);
+	}
+	elsif($action eq "usermod")
+	{
+		($rc, $out) = gse_root('ftp', 'usermod', $login, $home_path);
+	}
+	else
+	{
+		return 0;
+	}
+	return $rc == 0 ? "1;" . encode_list(split(/\n/, $out)) : -1;
 }
 
 sub start_fastdl
@@ -6844,8 +6413,8 @@ if [ -n "\$POST_UPDATE" ]; then
 fi
 log "copy complete archive=\$ARCHIVE"
 sleep 2
-if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files 2>/dev/null | grep -q '^agent_core\\.service'; then
-  systemctl restart agent_core.service >> "\$LOG" 2>&1 && exit 0
+if [ -x /usr/local/sbin/gse-root ]; then
+  sudo -n /usr/local/sbin/gse-root restart-agent >> "\$LOG" 2>&1 && exit 0
 fi
 cd "\$DEST" || exit 0
 if [ -f agent_core_run.pid ]; then kill "\$(cat agent_core_run.pid)" >/dev/null 2>&1 || true; fi
@@ -6894,8 +6463,8 @@ sub agent_restart
 			$service = 'agent_core' unless $service =~ /^[A-Za-z0-9_.-]{1,64}$/;
 			if (system("systemctl is-active --quiet $service") == 0)
 			{
-				system("bash -c 'sleep 2; systemctl restart $service' >/dev/null 2>&1 &");
-				return 1;
+				my ($rc) = gse_root('restart-agent');
+				return 1 if $rc == 0;
 			}
 
 			chdir AGENT_RUN_DIR;

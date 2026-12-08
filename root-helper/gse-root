@@ -1,0 +1,175 @@
+#!/usr/bin/perl -T
+# gse-root: the only command the GSE agent may run as root (sudoers: gameserver ALL=(root)
+# NOPASSWD: /usr/local/sbin/gse-root). It does a fixed list of jobs and checks every argument,
+# because anything running as the agent's account (a customer's mod included) can call it too.
+# Installed by install.sh as root:root 0755; its settings are in /etc/gse-root.conf (root only).
+#
+#   gse-root lock PATH            make PATH (and everything under it) unchangeable (chattr +i)
+#   gse-root unlock PATH          undo lock
+#   gse-root renice NICE PID...   set the priority (-20..19) of game processes of the agent's account
+#   gse-root reboot               restart the machine in 10 seconds (at most once an hour)
+#   gse-root restart-agent        restart the agent's own service (after an agent update)
+#   gse-root ftp list             Pure-FTPd accounts
+#   gse-root ftp show LOGIN
+#   gse-root ftp useradd LOGIN DIR      password on standard input
+#   gse-root ftp passwd LOGIN           password on standard input
+#   gse-root ftp usermod LOGIN DIR      new home folder
+#   gse-root ftp userdel LOGIN
+#
+# PATH and DIR must be inside a game server folder: <home_root>/<server id>/... where home_root
+# is listed in /etc/gse-root.conf. Exit codes: 0 done, 2 refused (bad arguments), 3 too soon
+# (reboot), 1 the job itself failed.
+use strict;
+use warnings;
+use Cwd ();
+
+$ENV{PATH} = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+delete @ENV{qw(IFS CDPATH ENV BASH_ENV PERL5LIB PERLLIB PERL5OPT)};
+umask 022;
+
+use constant CONF         => '/etc/gse-root.conf';
+use constant REBOOT_STAMP => '/var/lib/gse-root/last-reboot';
+use constant REBOOT_GAP   => 3600;
+
+sub refuse { my ($why) = @_; syslog_note("refused: $why"); print STDERR "gse-root: $why\n"; exit 2; }
+# The note may quote a refused argument: control characters are dropped and it is only ever passed as
+# one argument to logger, so it is safe to untaint.
+sub syslog_note { my ($text) = @_; $text =~ s/[\x00-\x1F\x7F]/?/g; ($text) = substr($text, 0, 400) =~ /^(.*)$/s; system('logger', '-t', 'gse-root', '--', $text); }
+
+my %conf = (home_root => []);
+# Tests run the helper as an ordinary user with their own settings file; as root only CONF counts.
+my $conf_file = CONF;
+($conf_file) = $ENV{GSE_ROOT_TEST_CONF} =~ m{^(/[^\0\n]+)$} if $< != 0 && $> != 0 && defined $ENV{GSE_ROOT_TEST_CONF};
+open(my $cf, '<', $conf_file) or refuse("no $conf_file");
+while (my $line = <$cf>) {
+	next if $line =~ /^\s*(#|$)/;
+	my ($k, $v) = $line =~ /^\s*(\w+)\s*=\s*(.*?)\s*$/ or next;
+	if ($k eq 'home_root') { push @{ $conf{home_root} }, $1 if $v =~ m{^(/[^\0\n]+)$}; }
+	elsif ($k eq 'agent_user') { $conf{agent_user} = $1 if $v =~ /^([a-z_][a-z0-9_-]{0,31})$/; }
+	elsif ($k eq 'agent_service') { $conf{agent_service} = $1 if $v =~ /^([A-Za-z0-9_.-]{1,64})$/; }
+}
+close $cf;
+my @agent = getpwnam($conf{agent_user} // '') or refuse('agent_user is not set in ' . CONF);
+my ($agent_uid, $agent_gid) = @agent[2, 3];
+refuse('agent_user must not be root') if $agent_uid == 0;
+
+# A path inside a game server folder: <home_root>/<id>/... or <home_root>/switch-old-<id>/...
+# Returns the untainted real path, or refuses.
+sub game_path {
+	my ($path, $want_dir) = @_;
+	refuse('a path is required') unless defined $path && $path ne '';
+	refuse('the path must be absolute') unless $path =~ m{^/};
+	refuse('the path has control characters') if $path =~ /[\x00-\x1F\x7F]/;
+	refuse("$path does not exist") unless -e $path || -l $path;
+	refuse("$path is a link") if -l $path;
+	my $real = Cwd::abs_path($path);
+	refuse("$path cannot be resolved") unless defined $real;
+	refuse("$path is not a folder") if $want_dir && !-d $real;
+	foreach my $root (@{ $conf{home_root} }) {
+		my ($root_real) = (Cwd::abs_path($root) // '') =~ m{^(/[^\0\n]*)$} or next;
+		if ($real =~ m{^\Q$root_real\E/((?:\d+|switch-old-\d+)(?:/.*)?)$}s) {
+			my @st = lstat($real);
+			refuse("$path does not belong to $conf{agent_user}") unless @st && $st[4] == $agent_uid;
+			return "$root_real/$1";
+		}
+	}
+	refuse("$path is not inside a game server folder");
+}
+
+sub ftp_login {
+	my ($login) = @_;
+	refuse('bad FTP login') unless defined $login && $login =~ /^([A-Za-z0-9][A-Za-z0-9._@-]{0,63})$/;
+	return $1;
+}
+
+sub read_password {
+	my $pw = <STDIN>;
+	refuse('a password is required on standard input') unless defined $pw;
+	chomp $pw;
+	refuse('bad password') unless $pw =~ /^([^\0\n\r]{1,128})$/;
+	return $1;
+}
+
+sub run_or_fail { my $rc = system(@_); exit($rc == 0 ? 0 : 1); }
+
+my $op = shift(@ARGV) // '';
+if ($op eq 'lock' || $op eq 'unlock') {
+	refuse("usage: gse-root $op PATH") unless @ARGV == 1;
+	my $path = game_path($ARGV[0], 0);
+	run_or_fail('chattr', '-Rf', ($op eq 'lock' ? '+i' : '-i'), '--', $path);
+}
+elsif ($op eq 'renice') {
+	my ($nice, @pids) = @ARGV;
+	refuse('usage: gse-root renice NICE PID...') unless defined $nice && $nice =~ /^(-?\d{1,2})$/ && @pids;
+	$nice = $1;
+	refuse('NICE must be -20..19') if $nice < -20 || $nice > 19;
+	my @ok;
+	foreach my $pid (@pids) {
+		refuse("bad pid $pid") unless $pid =~ /^(\d{1,9})$/;
+		$pid = $1;
+		my @st = stat("/proc/$pid");
+		refuse("process $pid does not belong to $conf{agent_user}") unless @st && $st[4] == $agent_uid;
+		push @ok, $pid;
+	}
+	syslog_note("renice $nice @ok");
+	run_or_fail('renice', '-n', $nice, '-p', @ok);
+}
+elsif ($op eq 'reboot') {
+	refuse('usage: gse-root reboot') if @ARGV;
+	my @st = stat(REBOOT_STAMP);
+	if (@st && time() - $st[9] < REBOOT_GAP) {
+		syslog_note('reboot refused: the last one was less than an hour ago');
+		print STDERR "gse-root: the machine was restarted less than an hour ago\n";
+		exit 3;
+	}
+	mkdir('/var/lib/gse-root', 0700);
+	open(my $fh, '>', REBOOT_STAMP) or exit 1;
+	print $fh time(), "\n";
+	close $fh;
+	syslog_note('reboot in 10 seconds');
+	run_or_fail('systemd-run', '--quiet', '--on-active=10', '/bin/systemctl', 'reboot');
+}
+elsif ($op eq 'restart-agent') {
+	refuse('usage: gse-root restart-agent') if @ARGV;
+	refuse('agent_service is not set in ' . CONF) unless $conf{agent_service};
+	syslog_note("restart $conf{agent_service}");
+	run_or_fail('systemd-run', '--quiet', '--on-active=2', '/bin/systemctl', 'restart', "$conf{agent_service}.service");
+}
+elsif ($op eq 'ftp') {
+	my $action = shift(@ARGV) // '';
+	my @uidgid = ('-u', $agent_uid, '-g', $agent_gid);
+	if ($action eq 'list' && !@ARGV) { run_or_fail('pure-pw', 'list'); }
+	elsif ($action eq 'show' && @ARGV == 1) { run_or_fail('pure-pw', 'show', ftp_login($ARGV[0])); }
+	elsif ($action eq 'userdel' && @ARGV == 1) {
+		my $login = ftp_login($ARGV[0]);
+		syslog_note("ftp userdel $login");
+		run_or_fail('pure-pw', 'userdel', $login, '-m');
+	}
+	elsif ($action eq 'useradd' && @ARGV == 2) {
+		my $login = ftp_login($ARGV[0]);
+		my $dir = game_path($ARGV[1], 1);
+		my $pw = read_password();
+		syslog_note("ftp useradd $login $dir");
+		open(my $p, '|-', 'pure-pw', 'useradd', $login, @uidgid, '-d', $dir, '-m') or exit 1;
+		print $p "$pw\n$pw\n";
+		exit(close($p) ? 0 : 1);
+	}
+	elsif ($action eq 'passwd' && @ARGV == 1) {
+		my $login = ftp_login($ARGV[0]);
+		my $pw = read_password();
+		syslog_note("ftp passwd $login");
+		open(my $p, '|-', 'pure-pw', 'passwd', $login, '-m') or exit 1;
+		print $p "$pw\n$pw\n";
+		exit(close($p) ? 0 : 1);
+	}
+	elsif ($action eq 'usermod' && @ARGV == 2) {
+		my $login = ftp_login($ARGV[0]);
+		my $dir = game_path($ARGV[1], 1);
+		syslog_note("ftp usermod $login $dir");
+		run_or_fail('pure-pw', 'usermod', $login, @uidgid, '-d', $dir, '-m');
+	}
+	else { refuse('usage: gse-root ftp list|show|useradd|passwd|usermod|userdel ...'); }
+}
+else {
+	refuse('usage: gse-root lock|unlock|renice|reboot|restart-agent|ftp ...');
+}

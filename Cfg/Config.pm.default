@@ -4,7 +4,6 @@
 	version => 'v1.4',
 	key => 'CHANGE_ME_PANEL_AGENT_KEY',
 	steam_license => 'Accept',
-	sudo_password => '',
 	web_admin_api_key => '',
 	web_api_url => '',
 	service_name => 'agent_core',
