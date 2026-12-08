@@ -5,7 +5,6 @@
 	ftp_method => 'PureFTPd',
 	autorestart_server => '1',
 	protocol_shutdown_waittime => '10',
-	linux_user_per_game_server => '1',
 	PortValidationEnabled => '1',
 	StartupValidationTimeoutSeconds => '180',
 	PortCheckIntervalSeconds => '5',

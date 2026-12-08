@@ -69,7 +69,6 @@ auto_restart="1"
 auto_update="0"
 screen_log_local="1"
 delete_logs_after="30"
-linux_user_per_game_server="1"
 protocol_shutdown_waittime="10"
 ftp_port="$DEFAULT_FTP_PORT"
 ftp_ip="$DEFAULT_IP"
@@ -231,7 +230,6 @@ cat > "$prefsfile" <<EOF
 	ftp_method => '${ftp_method_q}',
 	autorestart_server => '${auto_restart}',
 	protocol_shutdown_waittime => '${protocol_shutdown_waittime}',
-	linux_user_per_game_server => '${linux_user_per_game_server}',
 	PortValidationEnabled => '1',
 	StartupValidationTimeoutSeconds => '180',
 	PortCheckIntervalSeconds => '5',

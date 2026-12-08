@@ -80,7 +80,6 @@ use constant AGENT_PROTOCOL_VERSION => 1;
 use constant STEAM_DL_LIMIT => $Cfg::Config{steam_dl_limit};
 use constant SCREEN_LOG_LOCAL  => $Cfg::Preferences{screen_log_local};
 use constant DELETE_LOGS_AFTER  => $Cfg::Preferences{delete_logs_after};
-use constant LINUX_USER_PER_GAME_SERVER  => $Cfg::Preferences{linux_user_per_game_server};
 use constant CONTAINER_RUNTIME_ENABLED =>
   defined($Cfg::Preferences{container_runtime_enabled}) && $Cfg::Preferences{container_runtime_enabled} eq "1" ? 1 : 0;
 use constant CONTAINER_RUNTIME =>
@@ -131,7 +130,8 @@ use constant SCREENRC_TMP_FILE =>
   Path::Class::File->new(AGENT_RUN_DIR, 'screen_config.tmp');
 use constant SCREEN_TYPE_HOME   => "HOME";
 use constant SCREEN_TYPE_UPDATE => "UPDATE";
-use constant SERVER_RUNNER_USER => "server_runner";
+# Every game server runs as the agent's own account (gameserver), the user the installer creates.
+use constant GAME_USER => scalar(getpwuid($<));
 use constant FD_DIR => Path::Class::Dir->new(AGENT_RUN_DIR, 'FastDownload');
 use constant FD_ALIASES_DIR => Path::Class::Dir->new(FD_DIR, 'aliases');
 use constant FD_PID_FILE => Path::Class::File->new(FD_DIR, 'fd.pid');
@@ -975,7 +975,7 @@ if(-e Path::Class::File->new(FD_DIR, 'Settings.pm'))
 				$SIG{CHLD} = 'DEFAULT';
 				delete $ENV{$_} for grep { /^RESTIC_/ } keys %ENV;
 				$ENV{$_} = $env->{$_} for keys %$env;
-				# Game folders belong to per-server users (gamehome<id>), so restic runs as root when
+				# Game folders can hold files a game made with other owners, so restic runs as root when
 				# the agent user may use sudo without a password: it can then read every file and a
 				# restore puts back each file's owner. The repository settings pass in the environment.
 				my @argv = @$argv;
@@ -1093,12 +1093,7 @@ if(CONTAINER_RUNTIME_ENABLED)
 
 # Hands the Linux installation adapter what lives in this file: the run directory, the file-lock code and the ownership code.
 # set_path_ownership gets skipChattr = 1: only the files the XML lists are unlocked, never the whole home.
-my $installation_group = sub {
-	return SERVER_RUNNER_USER unless(defined LINUX_USER_PER_GAME_SERVER && LINUX_USER_PER_GAME_SERVER eq "1");
-	my $user = `whoami`;
-	chomp $user;
-	return $user;
-};
+my $installation_group = sub { return GAME_USER; };
 GSE::InstallationAdapter::configure(
 	run_dir => AGENT_RUN_DIR . '',
 	prepare_destination => sub {
@@ -1806,7 +1801,7 @@ sub container_game_context_without_decrypt
 	return (undef, "gamefiles folder is missing") unless(-d $game_root);
 	return (undef, "gamefiles folder must not be a symlink") if(-l $game_root);
 
-	my ($owner, $group) = gm_home_owner($home_id, $prepare ? 1 : 0);
+	my ($owner, $group) = gm_home_owner();
 	my @owner_pw = getpwnam($owner);
 	my $uid = @owner_pw ? $owner_pw[2] : undef;
 	my $gid = getgrnam($group);
@@ -2470,28 +2465,10 @@ sub gm_run_as
 	return ($out, $rc == 0 ? '' : "exit $rc");
 }
 
-# The Linux user that runs a server's game, and its group. With per-server users on, the user
-# gamehome<id> is created the first time it is needed (as before).
+# The Linux user that runs a server's game, and its group: always the agent's own account.
 sub gm_home_owner
 {
-	my ($home_id, $create) = @_;
-	my $owner = SERVER_RUNNER_USER;
-	my $group = SERVER_RUNNER_USER;
-	if(defined LINUX_USER_PER_GAME_SERVER && LINUX_USER_PER_GAME_SERVER eq "1")
-	{
-		$owner = "gamehome" . $home_id;
-		$group = `whoami`;
-		chomp $group;
-		my $userExists = `id -u $owner 2>/dev/null`;
-		if($create && not is_integer($userExists))
-		{
-			logger "User $owner currently doesn't exist... creating user...";
-			sudo_exec_without_decrypt("useradd -m $owner");
-			sudo_exec_without_decrypt("usermod -s /bin/bash $owner");
-			sudo_exec_without_decrypt("usermod -a -G \"$owner\" \"$group\"");
-		}
-	}
-	return ($owner, $group);
+	return (GAME_USER, GAME_USER);
 }
 
 # The panel can put a server's management home anywhere, so the agent keeps an index:
@@ -2554,7 +2531,7 @@ sub gm_launch
 	my ($home_id) = grep { $homes{$_} eq $dir } keys %homes;
 	return (0, "launch failed: $dir is not a known server folder") unless(defined($home_id));
 	my $bot = $script =~ m{/_alsoRun\.sh$} ? 1 : 0;
-	my ($owner) = gm_home_owner($home_id, 0);
+	my ($owner) = gm_home_owner();
 	return GameManagerLinux::launch_screen(
 		script => $script,
 		user => $owner,
@@ -2733,7 +2710,7 @@ sub universal_start_without_decrypt
 		return -18;
 	}
 
-	my ($owner, $group) = gm_home_owner($home_id, 1);
+	my ($owner, $group) = gm_home_owner();
 	my $agentGroup = `whoami`;
 	chomp $agentGroup;
 	my $screen_id = create_screen_id(SCREEN_TYPE_HOME, $home_id);
@@ -2918,7 +2895,7 @@ sub log_file_is_safe_without_decrypt
 sub read_log_tail_as_owner_without_decrypt
 {
 	my ($home_id, $log_file, $lines) = @_;
-	my ($owner) = gm_home_owner($home_id, 0);
+	my ($owner) = gm_home_owner();
 	my $agent_user = `whoami`;
 	chomp $agent_user;
 	(my $quoted = $log_file) =~ s/'/'\\''/g;
@@ -3817,7 +3794,7 @@ sub diagnose_facts
 		$game_path = $root if($ok);
 	}
 	my $exe = $manager->_executable_path($state);
-	my ($home_user) = gm_home_owner($home_id, 0);
+	my ($home_user) = gm_home_owner();
 	my $exit_code = $manager->_last_exit_code($home_id);
 
 	(my $quoted_game = $game_path) =~ s/'/'\\''/g;
@@ -3913,14 +3890,7 @@ sub check_b4_chdir
 		}
 	}
 
-	my $group = SERVER_RUNNER_USER;
-
-	if(defined LINUX_USER_PER_GAME_SERVER && LINUX_USER_PER_GAME_SERVER eq "1"){
-		$group = `whoami`;
-		chomp $group;
-	}
-
-	set_path_ownership($owner, $group, $path);
+	set_path_ownership($owner, GAME_USER, $path);
 
 	if (!chdir $path)
 	{
@@ -5545,21 +5515,8 @@ sub remove_home
 		return 0;
 	}
 
-	my $owner = get_path_owner($home_path_del);
 	secure_path_without_decrypt('chattr-i', $home_path_del);
 	my $deleted_home_dir = sudo_exec_without_decrypt('rm -rf \''.$home_path_del.'\'');
-
-	if (defined LINUX_USER_PER_GAME_SERVER && LINUX_USER_PER_GAME_SERVER eq "1"){
-		if ($owner ne SERVER_RUNNER_USER && begins_with($owner,'gamehome')){
-			my $kill_all_user = sudo_exec_without_decrypt('killall -u "' . $owner . '"');
-			my $deleted_user = sudo_exec_without_decrypt('userdel -r "' . $owner . '"');
-			my ($retval_del_user, $enc_out_del_user) = split(/;/, $deleted_user, 2);
-			if ($retval_del_user == 1){
-				logger "Removing and deleting user $owner";
-			}
-			my $deleted_user_group = sudo_exec_without_decrypt('groupdel "' . $owner . '"');
-		}
-	}
 
 	my ($retval, $enc_out) = split(/;/, $deleted_home_dir, 2);
 	if ($retval == 1){
@@ -5653,12 +5610,7 @@ sub find_user_by_screen_id
 {
 	my ($screen_id) = @_;
 
-	my $screen_user = SERVER_RUNNER_USER;
-
-	if(defined LINUX_USER_PER_GAME_SERVER && LINUX_USER_PER_GAME_SERVER eq "1"){
-		$screen_user = `whoami`;
-		chomp $screen_user;
-	}
+	my $screen_user = GAME_USER;
 
 	my $ret = sudo_exec_without_decrypt('find /var/run/screen -name "*'.$screen_id.'"');
 
@@ -5704,12 +5656,7 @@ sub get_path_owner
 {
 	my ($path) = @_;
 
-	my $path_owner = SERVER_RUNNER_USER;
-
-	if(defined LINUX_USER_PER_GAME_SERVER && LINUX_USER_PER_GAME_SERVER eq "1"){
-		$path_owner = `whoami`;
-		chomp $path_owner;
-	}
+	my $path_owner = GAME_USER;
 
 	if(-d $path)
 	{
@@ -5899,15 +5846,12 @@ sub ftp_mgr
 			chdir EHCP_DIR;
 			my $phpScript;
 			my $phpOut;
-			my $gidTwo = SERVER_RUNNER_USER;
 
 			chmod 0777, 'ehcp_ftp_log.txt';
 
 			# In order to access the FTP files, the vsftpd user needs to be added to the GSE agent group
 			sudo_exec_without_decrypt("usermod -a -G '$gid' ftp");
 			sudo_exec_without_decrypt("usermod -a -G '$gid' vsftpd");
-			sudo_exec_without_decrypt("usermod -a -G '$gidTwo' ftp");
-			sudo_exec_without_decrypt("usermod -a -G '$gidTwo' vsftpd");
 
 			if($action eq "list")
 			{
@@ -7632,12 +7576,7 @@ sub steam_workshop_without_decrypt
 		$download_method, $url_list, $filename_list) = @_;
 
 	# Creates mods path if it doesn't exist
-	my $owner = SERVER_RUNNER_USER;
-
-	if(defined LINUX_USER_PER_GAME_SERVER && LINUX_USER_PER_GAME_SERVER eq "1"){
-		$owner = `whoami`;
-		chomp $owner;
-	}
+	my $owner = GAME_USER;
 
 	if ( check_b4_chdir($mods_full_path, $owner) != 0)
 	{
@@ -7918,7 +7857,3 @@ sub is_integer {
    defined $_[0] && $_[0] =~ /^[+-]?\d+$/;
 }
 
-sub begins_with
-{
-    return substr($_[0], 0, length($_[1])) eq $_[1];
-}

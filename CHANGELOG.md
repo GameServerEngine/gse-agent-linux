@@ -4,6 +4,7 @@ Each fixed issue gets an entry under the version that shipped it: a one-line tit
 
 ## Unreleased (2026-12-07)
 
+- **Every game server runs as `gameserver`:** each Linux game server used to get its own account (`gamehome<id>`, the old `linux_user_per_game_server` option, on by default). That option and the unused `server_runner` fallback are removed: games, their files, installs and FTP all use the agent's own account. Existing servers are moved over by giving their folders to `gameserver` and deleting the `gamehome<id>` accounts.
 - **Game servers could open only 1024 files:** the earlier fix raised the limit on the agent's service, but a game starts through `su`, whose login session sets it back to 1024. `serverStart.sh` now raises it to 65536 before the game starts.
 - **A new server could not be installed from the file repository:** the rsync installer refused a management home that did not exist yet ("management_home is not an existing directory"). It now creates the server's folder below an existing folder (gamefiles follows), the same layout as every server: `<home>/` for the agent's files and `<home>/gamefiles` for the game. A game change also leaves `<home>/gamefiles` in the fresh folder.
 - **Restarting the agent stopped running backups:** restic ran inside the agent's service, so systemd stopped it with the agent. Each backup or restore now moves into its own scope (`gse-restic-<job>.scope`) and keeps running.
