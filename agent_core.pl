@@ -3838,21 +3838,27 @@ sub status_read_proc_ticks
 	return (\%ticks, \%name, \%parent, \%detail);
 }
 
-sub status_read_proc_rss
+# Memory each process has taken, in bytes: its own memory in RAM (RssAnon, RssShmem) plus what was swapped out
+# (VmSwap). Mapped files (RssFile: the program, libraries, mapped game data) are left out, because the system can
+# drop and re-read them at any time; VmRSS, used before 2026-12-08, counted them and missed swapped memory.
+# The same meaning as private bytes on Windows.
+sub status_read_proc_mem
 {
-	my %rss;
-	opendir(my $dh, '/proc') or return \%rss;
+	my %mem;
+	opendir(my $dh, '/proc') or return \%mem;
 	foreach my $pid (grep { /^\d+$/ } readdir($dh))
 	{
 		open(my $fh, '<', "/proc/$pid/status") or next;
+		my $kb = 0;
 		while (my $line = <$fh>)
 		{
-			if ($line =~ /^VmRSS:\s+(\d+)\s+kB/) { $rss{$pid} = $1 * 1024; last; }
+			$kb += $1 if $line =~ /^(?:RssAnon|RssShmem|VmSwap):\s+(\d+)\s+kB/;
 		}
 		close($fh);
+		$mem{$pid} = $kb * 1024;
 	}
 	closedir($dh);
-	return \%rss;
+	return \%mem;
 }
 
 sub status_top_five
@@ -3996,13 +4002,13 @@ sub status_sample
 		}
 	}
 	my $cpu_scale = $window > 0 ? 100 / $window : 0;
-	my $rss = status_read_proc_rss();
+	my $mem = status_read_proc_mem();
 	my @top_cpu = status_top_five(\%cpu_delta, $name2, $cpu_scale);
-	my @top_ram = status_top_five($rss, $name2, 0);
+	my @top_ram = status_top_five($mem, $name2, 0);
 	# Ticks one core gives in the window: $window counts the ticks of every core.
 	my $core_ticks = $elapsed * POSIX::sysconf(POSIX::_SC_CLK_TCK());
 	my $last = status_running_homes($parent2, status_read_proc_exe());
-	my @homes = status_home_lines($running, \%cpu_delta, $cpu_scale, $rss, $threads1, $threads2, $core_ticks, $last, $detail1, $detail2, $elapsed);
+	my @homes = status_home_lines($running, \%cpu_delta, $cpu_scale, $mem, $threads1, $threads2, $core_ticks, $last, $detail1, $detail2, $elapsed);
 
 	my $uptime = 0;
 	if (open(my $fh, '<', '/proc/uptime')) { my $l = <$fh>; close($fh); $uptime = int(($l // '0') =~ /^(\d+)/ ? $1 : 0); }
@@ -4217,7 +4223,7 @@ sub status_volume_window
 
 sub status_home_lines
 {
-	my ($running, $cpu_delta, $cpu_scale, $rss, $threads1, $threads2, $core_ticks, $last, $first_detail, $last_detail, $elapsed) = @_;
+	my ($running, $cpu_delta, $cpu_scale, $mem, $threads1, $threads2, $core_ticks, $last, $first_detail, $last_detail, $elapsed) = @_;
 	my @lines;
 	foreach my $id (sort { $a <=> $b } keys %$running)
 	{
@@ -4226,7 +4232,7 @@ sub status_home_lines
 		foreach my $pid (@{ $home->{pids} })
 		{
 			$cpu += ($cpu_delta->{$pid} || 0) * $cpu_scale;
-			$ram += $rss->{$pid} || 0;
+			$ram += $mem->{$pid} || 0;
 		}
 		my $main = status_main_thread_cores($home->{pids}, $threads1, $threads2, $core_ticks);
 		my ($disk, $disk_at) = status_home_disk($home->{dir}, $id);
