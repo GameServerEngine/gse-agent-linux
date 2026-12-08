@@ -194,6 +194,11 @@ install_service() {
 		return 0
 	fi
 
+	# Each game server runs as its own user (gamehome<id>) through su, and a login session takes its
+	# open-files limit from limits.conf (1024 by default). Games such as 7 Days to Die need far more.
+	printf '%s\n' '# Written by the GSE agent installer: open files for game servers (each runs as gamehome<id>).' \
+		'*    soft    nofile    65536' '*    hard    nofile    1048576' > /etc/security/limits.d/90-gse-game-servers.conf
+
 	cp "${install_dir}/systemd/agent_core.service" "$unit_path"
 	sed -i \
 		-e "s#{AGENT_PATH}#${install_dir}#g" \

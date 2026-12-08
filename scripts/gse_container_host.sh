@@ -127,7 +127,8 @@ grant_agent() {
 	need_root
 	local user="${1:-}"
 	[ -n "$user" ] && id "$user" >/dev/null 2>&1 || { echo "Usage: $0 grant-agent <agent user>" >&2; exit 2; }
-	# The docker group is root-equivalent. Only the agent user gets it.
+	# The docker group is root-equivalent. Only the agent user gets it, never game users.
+	case "$user" in gamehome*) echo "Refusing: $user is a game server user." >&2; exit 1 ;; esac
 	usermod -aG docker "$user"
 	echo "$user can use docker after the agent restarts."
 }

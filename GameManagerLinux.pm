@@ -1,7 +1,7 @@
 package GameManagerLinux;
 # Linux process and port checks for GameManager, the counterpart of GameManagerWin.pm.
-# Reading other processes' /proc entries, finding who holds a port and killing a process
-# need root. They go through the runner the agent sets
+# Each game runs as its own user (gamehome<id>), so reading its /proc entries, finding who
+# holds a port and killing a process need root. They go through the runner the agent sets
 # (set_runner), which uses the agent's sudo password. One root call reads the whole process
 # list, and every server checked in the same pass shares it, like GameManagerWin's process_table.
 use strict;
