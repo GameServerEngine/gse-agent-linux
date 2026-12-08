@@ -130,8 +130,8 @@ use constant SCREENRC_TMP_FILE =>
   Path::Class::File->new(AGENT_RUN_DIR, 'screen_config.tmp');
 use constant SCREEN_TYPE_HOME   => "HOME";
 use constant SCREEN_TYPE_UPDATE => "UPDATE";
-# The agent's own account (gameserver, made by the installer). It owns the server folders; each game
-# runs as its own account gamehome<id>, which is in no other server's group and has no sudo.
+# The agent's own account (gameserver, made by the installer). Every game server runs as it and
+# its files belong to it, on Linux as on Windows.
 use constant AGENT_USER => scalar(getpwuid($<));
 use constant FD_DIR => Path::Class::Dir->new(AGENT_RUN_DIR, 'FastDownload');
 use constant FD_ALIASES_DIR => Path::Class::Dir->new(FD_DIR, 'aliases');
@@ -683,13 +683,14 @@ if(-e Path::Class::File->new(FD_DIR, 'Settings.pm'))
 	}
 
 	# systemd stops every process in the agent's cgroup when the agent restarts, which would
-	# kill a running backup. The supervisor therefore moves itself into its own transient
-	# scope (gse-restic-<job>.scope) before starting restic; restic inherits the scope. Without
-	# passwordless sudo or busctl the job simply stays in the agent's cgroup.
+	# kill a running backup. The supervisor therefore moves itself into its own transient scope
+	# (gse-restic-<job>.scope) of the agent account's systemd user manager before starting
+	# restic; restic inherits the scope. Without a user manager the job stays in the agent's cgroup.
 	sub restic_job_leave_agent_cgroup
 	{
 		my ($job_id) = @_;
-		return 0 unless (-x '/usr/bin/sudo' && -x '/usr/bin/busctl');
+		my $runtime = "/run/user/$<";
+		return 0 unless (-x '/usr/bin/busctl' && -S "$runtime/bus");
 		my $pid = fork();
 		return 0 unless defined $pid;
 		if ($pid == 0)
@@ -697,7 +698,8 @@ if(-e Path::Class::File->new(FD_DIR, 'Settings.pm'))
 			open(STDIN,  '<', '/dev/null');
 			open(STDOUT, '>', '/dev/null');
 			open(STDERR, '>&', \*STDOUT);
-			exec { '/usr/bin/sudo' } 'sudo', '-n', '/usr/bin/busctl', 'call', 'org.freedesktop.systemd1',
+			$ENV{XDG_RUNTIME_DIR} = $runtime;
+			exec { '/usr/bin/busctl' } 'busctl', '--user', 'call', 'org.freedesktop.systemd1',
 				'/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager', 'StartTransientUnit',
 				'ssa(sv)a(sa(sv))', "gse-restic-$job_id.scope", 'fail', 3,
 				'PIDs', 'au', 1, getppid(),
@@ -976,16 +978,9 @@ if(-e Path::Class::File->new(FD_DIR, 'Settings.pm'))
 				$SIG{CHLD} = 'DEFAULT';
 				delete $ENV{$_} for grep { /^RESTIC_/ } keys %ENV;
 				$ENV{$_} = $env->{$_} for keys %$env;
-				# Game folders belong to per-server users (gamehome<id>), so restic runs as root when
-				# the agent user may use sudo without a password: it can then read every file and a
-				# restore puts back each file's owner. The repository settings pass in the environment.
+				# Game folders belong to the agent's account, so restic runs as the agent.
 				my @argv = @$argv;
 				shift @argv;
-				if (-x '/usr/bin/sudo' && system('/usr/bin/sudo -n true >/dev/null 2>&1') == 0)
-				{
-					exec { '/usr/bin/sudo' } 'sudo', '-n', '--preserve-env=RESTIC_REPOSITORY,RESTIC_PASSWORD', '--', $bin, @argv
-						or POSIX::_exit(127);
-				}
 				exec { $bin } 'restic', @argv or POSIX::_exit(127);
 			}
 
@@ -2455,35 +2450,10 @@ sub server_status_without_decrypt
 
 # ---- Game manager (shared with the Windows agent, see GameManager.pm) ----
 
-# Runs a shell command as root, or as $user, with the agent's sudo password.
-# Returns ($stdout, '') or ($stdout, $reason) when the command failed.
-sub gm_run_as
-{
-	my ($cmd, $user) = @_;
-	$user = 'root' unless(defined($user) && $user ne '');
-	(my $q = $cmd) =~ s/'/'\\''/g;
-	my $wrapped = $user eq 'root' ? "bash -c '$q'" : "su -s /bin/bash -c '$q' $user";
-	(my $pw = defined($SUDOPASSWD) ? $SUDOPASSWD : '') =~ s/'/'\\''/g;
-	my ($out, $rc) = GameManagerLinux::qx_rc("echo '$pw' | sudo -kS -p '' $wrapped 2>/dev/null");
-	return ($out, $rc == 0 ? '' : "exit $rc");
-}
-
-# The Linux user that runs a server's game, and its group. With per-server users on, the user
-# gamehome<id> is created the first time it is needed.
+# The Linux user that runs a server's game, and its group: always the agent's own account.
 sub gm_home_owner
 {
-	my ($home_id, $create) = @_;
-	my $owner = "gamehome" . $home_id;
-	my $group = AGENT_USER;
-	my $userExists = `id -u $owner 2>/dev/null`;
-	if($create && not is_integer($userExists))
-	{
-		logger "User $owner currently doesn't exist... creating user...";
-		sudo_exec_without_decrypt("useradd -m $owner");
-		sudo_exec_without_decrypt("usermod -s /bin/bash $owner");
-		sudo_exec_without_decrypt("usermod -a -G \"$owner\" \"$group\"");
-	}
-	return ($owner, $group);
+	return (AGENT_USER, AGENT_USER);
 }
 
 # The panel can put a server's management home anywhere, so the agent keeps an index:
@@ -2546,10 +2516,8 @@ sub gm_launch
 	my ($home_id) = grep { $homes{$_} eq $dir } keys %homes;
 	return (0, "launch failed: $dir is not a known server folder") unless(defined($home_id));
 	my $bot = $script =~ m{/_alsoRun\.sh$} ? 1 : 0;
-	my ($owner) = gm_home_owner($home_id, 0);
 	return GameManagerLinux::launch_screen(
 		script => $script,
-		user => $owner,
 		screen_id => $bot ? create_screen_id("BOT", $home_id) : create_screen_id(SCREEN_TYPE_HOME, $home_id),
 		screenrc => SCREENRC_FILE,
 		run_dir => AGENT_RUN_DIR,
@@ -2560,7 +2528,6 @@ our %GM_WINDOW;     # epoch of the last start/stop per server
 sub gm {
 	our $GM;
 	return $GM if($GM);
-	GameManagerLinux::set_runner(\&gm_run_as);
 	GameManagerLinux::set_helper(Path::Class::File->new(AGENT_RUN_DIR, 'gm_proc_table.pl')->stringify);
 	$GM = GameManager->new(
 		state_dir       => GAME_STARTUP_DIR,
@@ -2585,7 +2552,7 @@ sub gm {
 		write_script    => \&GameManagerLinux::write_server_script,
 		write_admin_script => \&GameManagerLinux::write_admin_script,
 		launcher_image  => 'screen',
-		shell_images    => ['screen', 'bash', 'sh', 'su', 'sudo', 'setsid'],
+		shell_images    => ['screen', 'bash', 'sh', 'setsid'],
 		fold_case       => 0,
 	);
 	return $GM;
@@ -2726,13 +2693,7 @@ sub universal_start_without_decrypt
 	}
 
 	my ($owner, $group) = gm_home_owner($home_id, 1);
-	my $agentGroup = `whoami`;
-	chomp $agentGroup;
 	my $screen_id = create_screen_id(SCREEN_TYPE_HOME, $home_id);
-
-	# Fix perms on the GSE agent user's homedir so other users can access owned files within this dir.
-	sudo_exec_without_decrypt('chmod -R ug+rwx $( getent passwd "' . $agentGroup . '" | cut -d: -f6 )');
-	sudo_exec_without_decrypt('find "$( getent passwd "' . $agentGroup . '" | cut -d: -f6 )" -type d -print0 | xargs -0 chmod o+x');
 
 	# Make the server executable runnable, owned by the server's user and locked (as before).
 	my $exe_path = "$game_binary_dir/$server_exe";
@@ -2910,20 +2871,8 @@ sub log_file_is_safe_without_decrypt
 sub read_log_tail_as_owner_without_decrypt
 {
 	my ($home_id, $log_file, $lines) = @_;
-	my ($owner) = gm_home_owner($home_id, 0);
-	my $agent_user = `whoami`;
-	chomp $agent_user;
 	(my $quoted = $log_file) =~ s/'/'\\''/g;
-	my $cmd = "tail -n " . (0 + $lines) . " -- '$quoted'";
-	my $out;
-	if(defined($owner) && $owner ne "" && $owner ne $agent_user && defined(getpwnam($owner)))
-	{
-		($out) = gm_run_as($cmd, $owner);
-	}
-	else
-	{
-		$out = `$cmd 2>/dev/null`;
-	}
+	my $out = `tail -n @{[0 + $lines]} -- '$quoted' 2>/dev/null`;
 	$out = "" unless(defined($out));
 	return map { "$_\n" } split(/\n/, $out);
 }
@@ -3787,11 +3736,11 @@ sub diagnose_read_file
 	return defined $text ? $text : '';
 }
 
-# Text of a command run as root through the agent's sudo (read-only commands only). '' when it fails.
+# Text of a read-only command run as the agent. '' when it fails.
 sub diagnose_run_text
 {
 	my ($command) = @_;
-	my ($out) = gm_run_as($command);
+	my ($out) = GameManagerLinux::run($command);
 	return defined $out ? $out : '';
 }
 
@@ -5534,15 +5483,6 @@ sub remove_home
 	secure_path_without_decrypt('chattr-i', $home_path_del);
 	my $deleted_home_dir = sudo_exec_without_decrypt('rm -rf \''.$home_path_del.'\'');
 
-	if (begins_with($owner,'gamehome')){
-		my $kill_all_user = sudo_exec_without_decrypt('killall -u "' . $owner . '"');
-		my $deleted_user = sudo_exec_without_decrypt('userdel -r "' . $owner . '"');
-		my ($retval_del_user, $enc_out_del_user) = split(/;/, $deleted_user, 2);
-		if ($retval_del_user == 1){
-			logger "Removing and deleting user $owner";
-		}
-		my $deleted_user_group = sudo_exec_without_decrypt('groupdel "' . $owner . '"');
-	}
 
 	my ($retval, $enc_out) = split(/;/, $deleted_home_dir, 2);
 	if ($retval == 1){
@@ -7881,9 +7821,4 @@ sub get_workshop_mods_info()
 
 sub is_integer {
    defined $_[0] && $_[0] =~ /^[+-]?\d+$/;
-}
-
-sub begins_with
-{
-    return substr($_[0], 0, length($_[1])) eq $_[1];
 }

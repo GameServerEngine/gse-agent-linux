@@ -1,24 +1,24 @@
 package GameManagerLinux;
 # Linux process and port checks for GameManager, the counterpart of GameManagerWin.pm.
-# Each game runs as its own user (gamehome<id>), so reading its /proc entries, finding who
-# holds a port and killing a process need root. They go through the runner the agent sets
-# (set_runner), which uses the agent's sudo password. One root call reads the whole process
-# list, and every server checked in the same pass shares it, like GameManagerWin's process_table.
+# Every game runs as the agent's own account (gameserver), so reading /proc, finding who holds
+# a port and stopping a process need no root. One call reads the whole process list, and every
+# server checked in the same pass shares it, like GameManagerWin's process_table.
 use strict;
 use warnings;
 
-our $RUNNER;       # sub ($shell_command, $user) -> ($stdout, '') or (undef, $reason)
+our $RUNNER;       # sub ($shell_command) -> ($stdout, '') or (undef, $reason); tests replace it
 our $HELPER;       # full path of gm_proc_table.pl
 our $TABLE_TTL = 3;
 
 sub set_runner { $RUNNER = $_[0]; return 1; }
 sub set_helper { $HELPER = $_[0]; return 1; }
 
-# Runs a shell command as root (or as $user). Returns ($stdout, '') or (undef, $reason).
-sub run_as {
-	my ($command, $user) = @_;
-	return (undef, 'no runner set') unless $RUNNER;
-	return $RUNNER->($command, $user // 'root');
+# Runs a shell command as the agent. Returns ($stdout, '') or (undef, $reason).
+sub run {
+	my ($command) = @_;
+	return $RUNNER->($command) if $RUNNER;
+	my ($out, $rc) = qx_rc('bash -c ' . sh_quote($command) . ' 2>/dev/null');
+	return ($out, $rc == 0 ? '' : "exit $rc");
 }
 
 # Runs a shell command and returns ($stdout, $exit_code). The code is printed by the command
@@ -62,7 +62,7 @@ sub forget_process_table { $PROCESS_TABLE = undef; return 1; }
 sub process_table {
 	return $PROCESS_TABLE if $PROCESS_TABLE && time() - $PROCESS_TABLE_AT < $TABLE_TTL;
 	return undef unless $HELPER;
-	my ($out) = run_as('perl ' . sh_quote($HELPER));
+	my ($out) = run('perl ' . sh_quote($HELPER));
 	my $rows = parse_proc_table($out);
 	return undef unless $rows;
 	($PROCESS_TABLE, $PROCESS_TABLE_AT) = ($rows, time());
@@ -214,7 +214,7 @@ sub parse_ss_listening {
 sub port_owner_pids {
 	my ($port) = @_;
 	return () unless $port && $port =~ /^\d+$/;
-	my ($out) = run_as('ss -Htulnp');
+	my ($out) = run('ss -Htulnp');
 	return parse_ss_owners($out, $port);
 }
 
@@ -243,7 +243,7 @@ sub kill_pid {
 	my $grace = defined $opt{grace} ? $opt{grace} : STOP_GRACE_SECONDS;
 	forget_process_table();
 	my @tree = grep { !$agent{$_} } ($pid, child_pids($pid));
-	my ($out, $err) = run_as('kill -TERM ' . join(' ', @tree) . ' 2>/dev/null; true');
+	my ($out, $err) = run('kill -TERM ' . join(' ', @tree) . ' 2>/dev/null; true');
 	for my $second (1 .. $grace) {
 		forget_process_table();
 		last unless grep { pid_alive($_) } @tree;
@@ -252,7 +252,7 @@ sub kill_pid {
 	forget_process_table();
 	my @left = grep { pid_alive($_) } @tree;
 	if (@left) {
-		my ($out2, $err2) = run_as('kill -KILL ' . join(' ', @left) . ' 2>/dev/null; true');
+		my ($out2, $err2) = run('kill -KILL ' . join(' ', @left) . ' 2>/dev/null; true');
 		$err ||= $err2;
 	}
 	forget_process_table();
@@ -267,18 +267,22 @@ sub executable_exists {
 	return $rc == 0 ? 1 : 0;
 }
 
-# Starts a script inside a detached screen session, as the server's user, from the agent folder
-# (screen_config writes the console log to screenlogs/screenlog.<title> there).
-# su gives the game its own login session, so it keeps running when the agent stops or restarts.
+# Starts a script inside a detached screen session from the agent folder (screen_config writes
+# the console log to screenlogs/screenlog.<title> there). The game gets its own scope in the
+# agent account's systemd user manager (lingering, set by the installer), so it keeps running
+# when the agent's service stops or restarts. Without a user manager it starts in the agent's
+# own service and stops with it.
 # Returns ($pid, '') with the screen PID (the launcher), or (0, $reason).
 sub launch_screen {
 	my (%a) = @_;
 	return (0, 'launch failed: no script') unless $a{script};
+	my $runtime = "/run/user/$<";
+	my $scope = -S "$runtime/bus" ? 'XDG_RUNTIME_DIR=' . sh_quote($runtime) . ' systemd-run --user --scope --quiet --collect -- ' : '';
 	my $cmd = 'cd ' . sh_quote($a{run_dir}) . ' && screen -wipe >/dev/null 2>&1;'
-		. ' setsid screen -D -m -t ' . sh_quote($a{screen_id}) . ' -c ' . sh_quote($a{screenrc})
+		. " $scope setsid screen -D -m -t " . sh_quote($a{screen_id}) . ' -c ' . sh_quote($a{screenrc})
 		. ' -S ' . sh_quote($a{screen_id}) . ' bash ' . sh_quote($a{script})
 		. ' </dev/null >/dev/null 2>&1 & echo $!';
-	my ($out, $err) = run_as($cmd, $a{user});
+	my ($out, $err) = run($cmd);
 	forget_process_table();
 	return (0, "launch failed: $err") if $err;
 	my ($pid) = ($out // '') =~ /(\d+)\s*\z/;
@@ -298,8 +302,8 @@ sub write_server_script {
 	my $q = \&sh_quote;
 	print $fh "#!/bin/bash\n"
 		. "# Game server $h->{id}. The agent runs this in screen and starts it again while RUNNING is wanted.\n"
-		# The game starts through su, whose login session resets open files to 1024; games such as
-		# 7 Days to Die need far more. Raise it to 65536 (or the hard limit when that is lower).
+		# Games such as 7 Days to Die need far more open files than the usual 1024. Raise it to
+		# 65536 (or the hard limit when that is lower).
 		. "ulimit -n 65536 2>/dev/null || ulimit -n \"\$(ulimit -Hn)\" 2>/dev/null\n"
 		. "echo \"\$(date '+%Y-%m-%d %H:%M:%S') start\" > " . $q->("$dir/last-start.txt") . "\n"
 		. "cd " . $q->($root) . " || exit 1\n"

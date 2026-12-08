@@ -194,10 +194,10 @@ install_service() {
 		return 0
 	fi
 
-	# Each game server runs as its own user (gamehome<id>) through su, and a login session takes its
-	# open-files limit from limits.conf (1024 by default). Games such as 7 Days to Die need far more.
-	printf '%s\n' '# Written by the GSE agent installer: open files for game servers (each runs as gamehome<id>).' \
-		'*    soft    nofile    65536' '*    hard    nofile    1048576' > /etc/security/limits.d/90-gse-game-servers.conf
+	# Game servers run as the agent's account, each in its own scope of that account's systemd user
+	# manager, so they keep running while the agent's service restarts. Lingering keeps the user
+	# manager running without a login.
+	loginctl enable-linger "$agent_user"
 
 	cp "${install_dir}/systemd/agent_core.service" "$unit_path"
 	sed -i \
