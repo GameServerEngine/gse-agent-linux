@@ -12,7 +12,7 @@ Older lists (for example docs/plans/BACKLOG.md) are copied into this file. Add n
 | T-001 | todo | open | Test restic job runner on Linux game hosts | Claude | 2026-11-05 | 2026-11-05 | - |
 | T-002 | issue | open | No test yet for the no_supervisor path in restic jobs | Claude | 2026-11-05 | 2026-11-05 | - |
 | T-003 | issue | open | Backup path check is a denylist; pin backup paths to home roots | Claude | 2026-11-05 | 2026-11-05 | - |
-| T-004 | goal | open | Move docs/plans/BACKLOG.md items into this file | Claude | 2026-11-05 | 2026-11-05 | - |
+| T-004 | goal | done | Move docs/plans/BACKLOG.md items into this file (2026-12-08: BACKLOG.md held no open items, only a note that the LGSL/GameQ plan is tracked in ACTIVE.md; file now points here) | Claude | 2026-11-05 | 2026-12-08 | - |
 | T-005 | issue | done | A dead watchdog is revived by a check every 30 seconds, like the Windows agent (reconcile_running_homes; tested on Ubuntu 24.04 2026-11-12) | Claude | 2026-11-12 | 2026-11-12 | - |
 | T-006 | todo | open | Tested on the dev server (Ubuntu 24.04) with a fake game; still test on kclinux with a real game before release | Claude | 2026-11-12 | 2026-11-12 | - |
 | T-007 | todo | done | Set the minimum Debian/Ubuntu release in requirements.json after testing on a host (kclinux was not reachable on 2026-11-12; Ubuntu 24.04 is being tested on the dev server) -- Set 2026-11-12: Ubuntu 22.04 / Debian 12 minimum, from container tests of the prerequisites and a compile check | Claude | 2026-11-12 | 2026-11-12 | - |
