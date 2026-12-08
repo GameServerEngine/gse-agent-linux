@@ -5408,7 +5408,7 @@ sub exec
 sub clone_home
 {
 	return "Bad Encryption Key" unless(decrypt_param(pop(@_)) eq "Encryption checking OK");
-	my ($source_home, $dest_home, $owner) = decrypt_params(@_);
+	my ($source_home, $dest_home) = decrypt_params(@_);
 	my ($time_start, $time_stop, $time_diff);
 	logger "Copying from $source_home to $dest_home...";
 
