@@ -4,6 +4,7 @@ Each fixed issue gets an entry under the version that shipped it: a one-line tit
 
 ## Unreleased (2026-12-09)
 
+- **Every Steam update and install said it failed to start:** the new start check read a failure code that the agent's own server setting always produces, then deleted SteamCMD's instruction file before SteamCMD had read it, so nothing was downloaded. The check now gets the real result.
 - **Updates and installs said they had started when they had not:** the agent ignored a failed `screen` start and answered success, so the panel showed "update started" while nothing ran. SteamCMD, Workshop, rsync and master server updates now report the failure, and the agent log gives screen's reason.
 - **Resource history counted memory a game had not taken and missed swapped memory:** the agent recorded VmRSS, which includes mapped files the system can drop at any time (the program, libraries, mapped game data) and leaves out memory moved to swap. It now records the game's own memory: RssAnon + RssShmem + VmSwap, the same meaning as on Windows.
 - **Container mode removed:** every game server runs the same way, natively as `gameserver`. The Docker backend (`container_*` RPCs, `GSE/Container`, `scripts/gse_container_host.sh`, the `container_*` preferences and the `container.<n>=` status lines) is gone, and the agent account is no longer in the `docker` group, which was the same as root.

@@ -74,3 +74,4 @@ Older lists (for example docs/plans/BACKLOG.md) are copied into this file. Add n
 | T-063 | todo | done | Failure reason with launcher exit code (GameManager.pm, shared with Windows). | Claude | 2026-12-05 |
 | T-064 | todo | done | Read-only RPC diagnose_home (GSE/Diagnose.pm shared, GSE/DiagnoseLinux.pm, tests/diagnose_test.pl). | Claude | 2026-12-05 |
 | T-065 | need | done | Deployed 1.14.0 to game4, game5, game6 and the core demo agent (2026-12-05, backups in <agent dir>/backups/deploy-20261205-1.14.0); diagnose_home answered live on game4 (contract 1, RUNNING, unknown home -> error) | Claude | 2026-12-05 |
+| T-066 | bug | open | SteamCMD updates reported 'failed to start' (SIGCHLD ignored in the start check); fix written, needs deploy | Claude | 2026-12-09 | 2026-12-09 | - |
