@@ -50,6 +50,7 @@ use Digest::SHA qw(hmac_sha256_hex);
 use Sys::Hostname qw(hostname);
 use GameManager;        # start, stop and monitor rules, shared with the Windows agent
 use GameManagerLinux;   # Linux process and port checks for GameManager
+use LaunchProfile;      # launch profiles: wrap, environment or replace the game start (panel launch_profiles)
 use GSE::FastDlSync ();  # FastDL staging folder and rsync push (same file as the Windows agent)
 use GSE::Diagnose ();      # read-only home check (same file as the Windows agent)
 use GSE::DiagnoseLinux (); # the Linux part of it
@@ -1832,7 +1833,8 @@ sub universal_start_without_decrypt
 {
 	my (
 		$home_id, $home_path, $server_exe, $run_dir,
-		$startup_cmd, $server_port, $server_ip, $cpu, $nice, $preStart, $envVars, $game_key, $console_log
+		$startup_cmd, $server_port, $server_ip, $cpu, $nice, $preStart, $envVars, $game_key, $console_log,
+		$lifecycle_json, $launch, $locked
 	   ) = @_;
 	logger "Start request received for HOME ID:$home_id.";
 	$home_path =~ s{/+$}{} if(defined($home_path));
@@ -1868,6 +1870,27 @@ sub universal_start_without_decrypt
 	my ($owner, $group) = gm_home_owner($home_id, 1);
 	my $screen_id = create_screen_id(SCREEN_TYPE_HOME, $home_id);
 
+	# Launch profile from the panel, or the one of the last start when this start sends none.
+	($launch, $locked) = LaunchProfile::remember($home_path, $launch, $locked);
+	my ($launch_mode, $launch_file) = LaunchProfile::parse($launch);
+	my $launch_error = LaunchProfile::check_file($game_binary_dir, $launch_mode, $launch_file);
+	if ($launch_error ne '')
+	{
+		logger "Start refused for HOME ID:$home_id: $launch_error.";
+		return -18;
+	}
+	if ($launch_mode eq 'replace')
+	{
+		$server_exe = $launch_file;
+	}
+	# The BepInEx guide's "chmod u+x run_bepinex.sh": a wrapper must be runnable.
+	my $launch_path = "$game_binary_dir/$launch_file";
+	if ($launch_mode eq 'wrap' && !-x $launch_path && !chmod(0775, $launch_path))
+	{
+		logger "Start refused for HOME ID:$home_id: $launch_file is not executable.";
+		return -18;
+	}
+
 	# Make the server executable runnable, owned by the server's user and locked (as before).
 	my $exe_path = "$game_binary_dir/$server_exe";
 	secure_path_without_decrypt('chattr-i', $exe_path);
@@ -1882,6 +1905,12 @@ sub universal_start_without_decrypt
 	# The game command. The executable comes first (GameManager matches the running game by it);
 	# wine, the CPU list and the priority go in GSE_LAUNCH_PREFIX in gse_prestart.sh.
 	$startup_cmd = replace_Env_Vars($screen_id, $home_id, $game_root, $startup_cmd, $game_key, $home_path);
+	my $locked_twice = LaunchProfile::repeated_locked($startup_cmd, $locked);
+	if ($locked_twice ne '')
+	{
+		logger "Start refused for HOME ID:$home_id: the command sets $locked_twice more than once.";
+		return -19;
+	}
 	my $file_extension = lc(substr($server_exe, -4));
 	my @prefix;
 	push @prefix, "taskset -c $cpu" if(defined($cpu) && $cpu ne '' && $cpu ne 'NA');
@@ -1897,6 +1926,10 @@ sub universal_start_without_decrypt
 		push @prefix, "wine" if($file_extension eq ".exe" || $file_extension eq ".bat");
 		$command = "\"$exe_path\" $startup_cmd";
 	}
+	# wrap: the profile's script runs the game, so it comes after taskset and nice, before the game.
+	push @prefix, "./$launch_file" if($launch_mode eq 'wrap');
+	# environment: the profile's file is loaded with the other environment lines.
+	$envVars = (defined $envVars ? "$envVars\n" : '') . ". " . GameManagerLinux::sh_quote("$game_binary_dir/$launch_file") if($launch_mode eq 'environment');
 	if(!gm_write_prestart($home_id, $home_path, $game_root, $game_key, $screen_id, $preStart, $envVars, join(' ', @prefix)))
 	{
 		logger "Unable to write gse_prestart.sh in $home_path: $!";
@@ -4599,7 +4632,8 @@ sub restart_server_without_decrypt
 {
 	my ($home_id, $server_ip, $server_port, $control_protocol,
 		$control_password, $control_type, $home_path, $server_exe, $run_dir,
-		$cmd, $cpu, $nice, $preStart, $envVars, $game_key, $console_log, $restart_reason) = @_;
+		$cmd, $cpu, $nice, $preStart, $envVars, $game_key, $console_log, $restart_reason,
+		$lifecycle_json, $launch, $locked) = @_;
 	$restart_reason = "panel_restart" unless(defined($restart_reason) && $restart_reason ne "");
 	my $correlation_id = new_correlation_id();
 	my $restart_started_event = $restart_reason eq "scheduled_restart" ? "scheduled_restart_started" : "automatic_restart_started";
@@ -4621,7 +4655,8 @@ sub restart_server_without_decrypt
 	{
 		# Stop has confirmed the port is free; GameManager frees it again before launch. No wait.
 		if (universal_start_without_decrypt($home_id, $home_path, $server_exe, $run_dir,
-											$cmd, $server_port, $server_ip, $cpu, $nice, $preStart, $envVars, $game_key, $console_log) == 1)
+											$cmd, $server_port, $server_ip, $cpu, $nice, $preStart, $envVars, $game_key, $console_log,
+											'', $launch, $locked) == 1)
 		{
 			queue_agent_event($restart_success_event, "info", {
 				home_id => $home_id,
